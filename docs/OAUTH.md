@@ -49,7 +49,7 @@ In the Cloudflare dashboard, add a third **Secret** named `OAUTH_PAIRING_CODE`. 
 1. In ChatGPT on the web, open **Plugins → + → Add custom MCP server**. If your workspace shows the legacy interface, see the official guide above.
 2. Name it **Garmin**. Under **Connection**, enter your endpoint URL **with `/mcp`**, such as `https://your-worker.your-subdomain.workers.dev/mcp`. Select **OAuth**.
 3. Review the warning and create the plugin. When ChatGPT opens the authorization page, check the domain matches your own Worker. Enter only the **OAuth pairing code** there and allow `garmin:read`. Do not enter your Garmin key or MCP bearer token into this form.
-4. Start a **new chat**, type `@Garmin` and select the plugin. Ask it to list the Garmin datasets (five tools, 28 documented reads), then to read sleep for a date where Garmin Connect shows a synced record. Tool discovery tests the MCP connection; the sleep request tests the Garmin connection.
+4. Start a **new chat**, type `@Garmin` and select the plugin. Ask it to list the four Garmin tools, then to read sleep for a date where Garmin Connect shows a synced record. Tool discovery tests the MCP connection; the sleep request tests the Garmin connection.
 
 The access token expires after one hour and ChatGPT can refresh it automatically. Refresh grants expire only after 180 days without a successful refresh; each refresh restarts that inactivity window. Dynamic registrations are valid for 365 days and renew with continued token exchanges. A revoked or already expired connection may require one new authorization. The Worker does not bypass the initial consent or ChatGPT's own session policies.
 

@@ -1,31 +1,100 @@
-# Personal API coverage
+# Personal API prototype contract
 
-**Scope:** 28 official read-only API endpoints, Garmin Connect Personal API Swagger 1.0.0. Documentation checked 7 December 2026. A listed endpoint is implemented, not an assurance of live availability or field coverage for every Garmin device. This is not a Garmin Business integration.
+This branch exposes four official Garmin Connect Personal API reads. An endpoint being documented does not guarantee that a field or record exists for every device or account.
 
-- **Activity (6):** activity types, detail, performed workouts, paginated activity search, original FIT download, wellness activity summaries.
-- **Health (19):** heart-rate zones, fitness age, weight goals, day HRV, range HRV, VO₂max, nutrition, day sleep, range sleep, hydration, steps, stress, daily wellness summary, range daily wellness summaries, all weight entries, range weight summary, Body Battery, SpO₂ and daily heart-rate sample data.
-- **Women's health (2):** cycle summary and detailed cycle day, only by direct request. No background collection.
-- **Profile (1):** profile settings with direct identifiers omitted.
+## Tools and limits
 
-The new tools are additive: `garmin_capabilities` lists the catalog and accepted parameters; `garmin_personal_data` selects one read-only dataset; `garmin_swim_details` reads a pool swim by Garmin activity identifier. The original `garmin_recovery` and `garmin_activities` keep their behavior. The API key exchange is internal and never exposed as a tool. No unofficial endpoints are used.
+| Tool | Dataset | Range and pagination |
+| --- | --- | --- |
+| `garmin_profile_settings` | `profile_settings` | No arguments |
+| `garmin_activity_search` | `activity_search` | Optional official filters; `start` defaults to 0, `limit` to 20 and accepts 1–99; two supplied dates form an inclusive range of at most 28 days |
+| `garmin_sleep_range` | `sleep_range` | Required `startDate` and `endDate`; 1–31 inclusive days |
+| `garmin_hrv_range` | `hrv_range` | Required `fromDate` and `toDate`; 1–28 inclusive days |
 
-Example arguments:
+The authoritative argument schemas are returned by `tools/list`. Unknown arguments are rejected before any Garmin request. Activity array filters are sent as repeated query parameters. Activity start and end dates may be supplied independently.
+
+Example activity arguments:
 
 ```json
-{"dataset":"activity_search","parameters":{"startDate":"2025-01-03","endDate":"2025-01-03","activityType":"swimming","start":0,"limit":20}}
+{
+  "startDate": "2026-12-01",
+  "endDate": "2026-12-06",
+  "activityType": "running",
+  "start": 0,
+  "limit": 20
+}
 ```
+
+Example sleep arguments:
 
 ```json
-{"activityId":12345,"section":"activeLengths","offset":0,"limit":50}
+{
+  "startDate": "2026-12-01",
+  "endDate": "2026-12-06"
+}
 ```
 
-Use a returned activity identifier, not the example ID, on your own deployment. For the swim total use section `summary`; for pauses use `restIntervals`; separate timer stops are listed as `timerEvents`. The time attributed to active lengths uses the FIT timer field when present (elapsed-time fallback); pace uses only lengths with both time and a valid pool distance. Idle lengths are counted separately. Missing or ambiguous lengths are not silently filled. For JSON charts such as `heartRateValues`, use the section selector and offset/limit. Garmin activity pagination uses the inner parameters `start` and `limit`, with `garminPage.nextStart` provided when a further page might exist. Paginators have bounds, and older ranges may require separate requests.
+Example HRV arguments:
 
-## Privacy and validation gates
+```json
+{
+  "fromDate": "2026-12-01",
+  "toDate": "2026-12-06"
+}
+```
 
-- Endpoints target only the fixed Garmin origin. No arbitrary URLs, no location search filters or raw payloads. Scoped requests discard raw route coordinates, account identifiers, notes and media before returning results. Sensitive wellness categories are available only to the authenticated user and only when requested. Your chat client may retain the data returned to it.
-- Original activity ZIP/FIT has bounded input, one FIT file, and integrity checking. No raw file is returned or stored by the Worker. Very large activities may exceed limits or the chosen Cloudflare plan’s runtime limits; this was not benchmarked on all devices.
-- To validate the replacement, set up a **separate private preview Worker** with its own tokens and optional OAuth KV. Run local tests with `npm ci && npm test && npm run test:oauth`. Validate live only against the owner's authorized data. Start with one pool swim, compare the distance and values against Garmin Connect, then verify availability and units on other documented endpoints. Keep secrets out of the repo, chat and logs.
-- Do not interpret Training Readiness or Training Status as supported merely because a different Garmin integration or the official Connect app displays them. Unavailable data is not zero.
+## Projection and sensitivity
 
-Sources: [Personal API Swagger](https://developer.garmin.com/gc-developer-program/personal/swagger-docs), [Garmin's Personal API client](https://github.com/garmin/connect-personal-api-python), [Garmin FIT activity decoder cookbook](https://developer.garmin.com/fit/articles/cookbook/decoding_activity_files.html).
+Every tool declares `projection: "full_garmin_json"`. This is a deliberate per-tool choice to preserve the complete Garmin JSON document instead of using the upstream global `privateField` and `safeString` filters.
+
+Consequently, identifiers, profile names, activity titles, notes, media URLs, and location coordinates can be returned when present. These are sensitive data. Client permissions and retention settings must be reviewed before enabling the tools. No field is promised when Garmin does not return it.
+
+The Worker accepts at most 2 MiB from Garmin and returns at most 60,000 characters in an MCP result. Larger results fail with `response_too_large`; the Worker does not truncate a document and label it complete.
+
+## Missing data and errors
+
+- An empty body, `null`, `[]`, or `{}` produces `state: "no_data"`.
+- Zero, false, and empty strings inside a non-empty document are preserved.
+- Invalid arguments fail before network access.
+- Invalid MCP Bearer credentials receive HTTP 401 before any Garmin request.
+- Garmin `401` invalidates the cached access token. The failed call is not retried automatically.
+- Garmin `429` and `5xx` responses return sanitized `garmin_http_<status>` errors without automatic retries. Callers must apply backoff before trying again.
+- Malformed JSON and an invalid activity-search envelope return `data_format`.
+- Upstream redirects are not followed.
+
+## Activity pagination
+
+Activity search uses Garmin's `start` and `limit` parameters. The result includes:
+
+```json
+{
+  "garminPage": {
+    "start": 0,
+    "limit": 20,
+    "returned": 20,
+    "mayHaveMore": true,
+    "nextStart": 20
+  }
+}
+```
+
+`mayHaveMore` means the returned page reached the requested limit; it does not prove that another record exists. `nextStart` is null on a short page. Sleep and HRV use bounded date ranges rather than local array truncation.
+
+## Token renewal
+
+The token endpoint is internal and is not an MCP tool. The Worker reads the JWT `exp` claim, renews when less than one hour remains, and renews after key rotation or a Garmin `401`. Only the token, expiration, and a SHA-256 key fingerprint are held in the in-memory session; the raw Garmin key is not cached there.
+
+Garmin access tokens last 24 hours or until key expiration, whichever comes first. Refresh tokens are unsupported. Replacing an expired or revoked Personal API key is a manual step; replacing a 24-hour access token is automatic.
+
+## Validation gates
+
+The automated suite uses synthetic data only. Before deployment or real use:
+
+- validate all four responses against an authorized Garmin Connect account;
+- confirm actual fields, range limits, and activity pagination;
+- test Vibe Android and then macOS if available, recording the negotiated MCP version;
+- verify per-tool permissions and invalid-Bearer rejection;
+- measure Cloudflare Free CPU, memory, and subrequest consumption;
+- keep real keys, tokens, and health payloads out of the repository, tests, prompts, and logs.
+
+Sources: [Personal API Swagger](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/), [Garmin Personal API FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq/), and [Garmin's official Python client](https://github.com/garmin/connect-personal-api-python).

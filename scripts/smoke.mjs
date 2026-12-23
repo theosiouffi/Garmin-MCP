@@ -38,9 +38,9 @@ try {
       const res = await call(url, token);
       if (!res.ok) throw new Error("Authenticated discovery failed: HTTP " + res.status);
       const names = (await res.json()).result?.tools?.map(t => t.name)?.sort();
-      if (JSON.stringify(names) !== JSON.stringify(["garmin_activities", "garmin_capabilities", "garmin_personal_data", "garmin_recovery", "garmin_swim_details"]))
+      if (JSON.stringify(names) !== JSON.stringify(["garmin_activity_search", "garmin_hrv_range", "garmin_profile_settings", "garmin_sleep_range"]))
         throw new Error("Unexpected tool list.");
-      console.log("PASS: all five read-only tools are discoverable. No health data queried.");
+      console.log("PASS: all four read-only tools are discoverable. No health data queried.");
     }
   }
 } catch (error) {

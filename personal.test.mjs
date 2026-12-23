@@ -1,83 +1,167 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Encoder,Profile} from '@garmin/fitsdk';
-import {zipSync} from 'fflate';
-import {catalog} from './personal-catalog.mjs';
-import {fitView,summarizeSwim} from './fit.mjs';
 import {createWorker} from './worker.mjs';
 
 const env={GARMIN_API_KEY:'synthetic.key',MCP_ACCESS_TOKEN:'T'.repeat(43)};
-const stamp=new Date('2025-01-03T08:00:00Z');
-function sampleFit(){
-  const enc=new Encoder(), m=Profile.MesgNum;
-  enc.onMesg(m.FILE_ID,{type:'activity',manufacturer:'development',product:1,serialNumber:10499,timeCreated:stamp});
-  enc.onMesg(m.SESSION,{sport:'swimming',subSport:'lapSwimming',poolLength:25,poolLengthUnit:'metric',firstLengthIndex:0,numLengths:3,numActiveLengths:2, startTime:stamp});
-  enc.onMesg(m.LENGTH,{messageIndex:0,lengthType:'active',startTime:stamp,totalTimerTime:25,totalElapsedTime:25,totalStrokes:19,swimStroke:'freestyle'});
-  enc.onMesg(m.LENGTH,{messageIndex:1,lengthType:'idle',totalTimerTime:50,totalElapsedTime:50});
-  enc.onMesg(m.LENGTH,{messageIndex:2,lengthType:'active',totalTimerTime:35,totalElapsedTime:35,totalStrokes:21,swimStroke:'freestyle'});
-  enc.onMesg(m.RECORD,{timestamp:stamp,heartRate:155,positionLat:53333,positionLong:45331});
-  return enc.close();
-}
-const fit=sampleFit(), zip=zipSync({'activity.fit':fit});
+const encode=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+const accessToken=encode({alg:'none',typ:'JWT'})+'.'+encode({exp:Math.floor(Date.now()/1000)+86400})+'.signature';
 function fixture(handler){
- const traffic=[];
- return {w:createWorker(async req=>{const url=new URL(req.url);traffic.push({url,method:req.method,accept:req.headers.get('accept')});return req.method==='POST'?new Response('fixture.test.token'):handler(url,req);}),traffic};
+  const traffic=[];
+  const w=createWorker(async req=>{
+    const url=new URL(req.url);
+    traffic.push({url,method:req.method,authorization:req.headers.get('authorization')});
+    return req.method==='POST'?new Response(accessToken):handler(url,req);
+  });
+  return {w,traffic};
 }
 async function call(w,name,args={},e=env){
- const request=new Request('https://mcp.invalid/mcp',{method:'POST',headers:{Authorization:'Bearer '+e.MCP_ACCESS_TOKEN,'content-type':'application/json'},body:JSON.stringify({id:1,jsonrpc:'2.0',method:'tools/call',params:{name,arguments:args}})});
- const msg=await (await w.fetch(request,e)).json();
- return {payload:JSON.parse(msg.result.content[0].text),error:msg.result.isError};
+  const request=new Request('https://mcp.invalid/mcp',{method:'POST',headers:{Authorization:'Bearer '+e.MCP_ACCESS_TOKEN,'content-type':'application/json'},body:JSON.stringify({id:1,jsonrpc:'2.0',method:'tools/call',params:{name,arguments:args}})});
+  const message=await (await w.fetch(request,e)).json();
+  return {message,payload:message.result?JSON.parse(message.result.content[0].text):null,error:message.result?.isError??true};
 }
-const sampleFor=(name,type)=>type==='date'?'2025-01-03':name==='activityId'?12345:type==='array'?['RUNNING','CYCLING']:type==='boolean'?false:1;
-for(const [dataset,o] of Object.entries(catalog)){
- test('official read '+dataset,async()=>{
-  const parameters=Object.fromEntries(o.params.filter(p=>p[3]||p[0]==='sport').map(([n,_,t])=>[n,sampleFor(n,t)]));
-  const {w,traffic}=fixture(()=>dataset==='activity_original'?new Response(zip):new Response(null,{status:204}));
-  const r=await call(w,'garmin_personal_data',{dataset,parameters,...(dataset==='activity_original'?{section:'summary'}:{})});
-  assert.equal(r.error,false,JSON.stringify(r));
+async function list(w){
+  const request=new Request('https://mcp.invalid/mcp',{method:'POST',headers:{Authorization:'Bearer '+env.MCP_ACCESS_TOKEN,'content-type':'application/json'},body:JSON.stringify({id:1,jsonrpc:'2.0',method:'tools/list'})});
+  return (await (await w.fetch(request,env)).json()).result.tools;
+}
+const cases=[
+  {
+    name:'garmin_profile_settings',args:{},path:'/userprofile-service/userprofile/settings',
+    response:{displayName:'Synthetic User',preferredLocale:'en-US',futureField:{preserved:true}}
+  },
+  {
+    name:'garmin_activity_search',args:{startDate:'2026-12-01',endDate:'2026-12-06',start:5,limit:2,activityType:'running',excludedActivitySubType:['CYCLING']},
+    path:'/activitylist-service/activities/search/activities',
+    response:[
+      {activityId:101,activityName:'Synthetic run',userProfileId:42,locationName:'Synthetic location',notes:'Synthetic note',summaryDTO:{startLatitude:45,startLongitude:8,distance:0}},
+      {activityId:102,activityName:'Second run',summaryDTO:{distance:2000}}
+    ]
+  },
+  {
+    name:'garmin_sleep_range',args:{startDate:'2026-12-01',endDate:'2026-12-06'},
+    path:'/sleep-service/sleep/dailySleepSummariesByDate',
+    response:[{id:99,userProfilePK:42,calendarDate:'2026-12-06',sleepTimeSeconds:0,userNote:'Synthetic sleep note'}]
+  },
+  {
+    name:'garmin_hrv_range',args:{fromDate:'2026-12-01',toDate:'2026-12-06'},
+    path:'/hrv-service/hrv/daily/2026-12-01/2026-12-06',
+    response:{userProfilePk:42,hrvSummaries:[{calendarDate:'2026-12-06',lastNightAvg:0}],futureField:'preserved'}
+  }
+];
+for(const item of cases){
+  test(item.name+' uses its official route and preserves complete Garmin JSON',async()=>{
+    const {w,traffic}=fixture(()=>Response.json(item.response));
+    const out=await call(w,item.name,item.args);
+    assert.equal(out.error,false,JSON.stringify(out));
+    assert.equal(out.payload.dataset,item.name.slice(7));
+    assert.equal(out.payload.projection,'full_garmin_json');
+    assert.deepEqual(out.payload.data,item.response);
+    assert.equal(traffic.length,2);
+    assert.equal(traffic[1].method,'GET');
+    assert.equal(traffic[1].url.origin,'https://personal.connectapi.garmin.com');
+    assert.equal(traffic[1].url.pathname,item.path);
+    assert.equal(traffic[1].authorization,'Bearer '+accessToken);
+    if(item.name==='garmin_activity_search'){
+      assert.equal(traffic[1].url.searchParams.get('start'),'5');
+      assert.equal(traffic[1].url.searchParams.get('limit'),'2');
+      assert.equal(traffic[1].url.searchParams.get('activityType'),'running');
+      assert.deepEqual(traffic[1].url.searchParams.getAll('excludedActivitySubType'),['CYCLING']);
+      assert.deepEqual(out.payload.garminPage,{start:5,limit:2,returned:2,mayHaveMore:true,nextStart:7});
+    }
+    if(item.name==='garmin_sleep_range'){
+      assert.equal(traffic[1].url.searchParams.get('startDate'),'2026-12-01');
+      assert.equal(traffic[1].url.searchParams.get('endDate'),'2026-12-06');
+    }
+  });
+}
+test('tool schemas expose only static per-route arguments',async()=>{
+  const {w,traffic}=fixture(()=>Response.json({}));
+  const tools=await list(w);
+  assert.deepEqual(tools.map(x=>x.name),['garmin_profile_settings','garmin_activity_search','garmin_sleep_range','garmin_hrv_range']);
+  const byName=Object.fromEntries(tools.map(x=>[x.name,x]));
+  assert.deepEqual(byName.garmin_profile_settings.inputSchema.required,[]);
+  assert.deepEqual(byName.garmin_activity_search.inputSchema.required,[]);
+  assert.deepEqual(byName.garmin_sleep_range.inputSchema.required,['startDate','endDate']);
+  assert.deepEqual(byName.garmin_hrv_range.inputSchema.required,['fromDate','toDate']);
+  assert.equal(byName.garmin_activity_search.inputSchema.properties.limit.maximum,99);
+  assert.equal(byName.garmin_activity_search.inputSchema.properties.limit.default,20);
+  assert.equal(traffic.length,0);
+});
+test('empty Garmin responses are no_data while zero values remain data',async()=>{
+  for(const response of [new Response(null,{status:204}),Response.json(null),Response.json([]),Response.json({})]){
+    const {w}=fixture(()=>response);
+    const out=await call(w,'garmin_profile_settings');
+    assert.equal(out.error,false);
+    assert.equal(out.payload.state,'no_data');
+    assert.equal(Object.hasOwn(out.payload,'data'),false);
+  }
+  const {w}=fixture(()=>Response.json([{calendarDate:'2026-12-06',sleepTimeSeconds:0,awakeCount:0}]));
+  const out=await call(w,'garmin_sleep_range',{startDate:'2026-12-06',endDate:'2026-12-06'});
+  assert.equal(out.error,false);
+  assert.equal(out.payload.data[0].sleepTimeSeconds,0);
+  assert.equal(out.payload.data[0].awakeCount,0);
+  assert.equal(out.payload.state,undefined);
+});
+test('invalid tools and arguments are rejected before network access',async()=>{
+  const {w,traffic}=fixture(()=>Response.json({}));
+  const invalid=[
+    ['garmin_personal_data',{dataset:'sleep_range'}],
+    ['garmin_swim_details',{activityId:1}],
+    ['garmin_profile_settings',{unexpected:true}],
+    ['garmin_activity_search',{limit:1000}],
+    ['garmin_activity_search',{startDate:'2026-02-29'}],
+    ['garmin_activity_search',{startDate:'2026-01-02',endDate:'2026-01-01'}],
+    ['garmin_sleep_range',{startDate:'2026-12-01'}],
+    ['garmin_sleep_range',{startDate:'2026-11-01',endDate:'2026-12-06'}],
+    ['garmin_hrv_range',{fromDate:'2026-11-01',toDate:'2026-12-06'}],
+    ['garmin_hrv_range',{fromDate:'2026-12-01',toDate:'2026-12-06',section:'hrvSummaries'}]
+  ];
+  for(const [name,args] of invalid)assert.equal((await call(w,name,args)).error,true,name);
+  assert.equal(traffic.length,0);
+});
+test('sleep and HRV ranges include both boundary days and reject the next day',async()=>{
+  const accepted=[
+    ['garmin_sleep_range',{startDate:'2026-11-01',endDate:'2026-12-01'},[{calendarDate:'2026-12-01'}]],
+    ['garmin_hrv_range',{fromDate:'2026-11-01',toDate:'2026-11-28'},{hrvSummaries:[{calendarDate:'2026-11-28'}]}]
+  ];
+  for(const [name,args,response] of accepted){
+    const {w,traffic}=fixture(()=>Response.json(response));
+    assert.equal((await call(w,name,args)).error,false,name);
+    assert.equal(traffic.length,2);
+  }
+  const rejected=[
+    ['garmin_sleep_range',{startDate:'2026-11-01',endDate:'2026-12-02'}],
+    ['garmin_hrv_range',{fromDate:'2026-11-01',toDate:'2026-11-29'}]
+  ];
+  for(const [name,args] of rejected){
+    const {w,traffic}=fixture(()=>Response.json({}));
+    const out=await call(w,name,args);
+    assert.equal(out.error,true,name);
+    assert.equal(out.payload.error,'invalid_date_range');
+    assert.equal(traffic.length,0);
+  }
+});
+test('activity search accepts either optional date boundary and reports a short page',async()=>{
+  for(const args of [{startDate:'2026-12-01'},{endDate:'2026-12-06'}]){
+    const {w,traffic}=fixture(()=>Response.json([{activityId:1}]));
+    const out=await call(w,'garmin_activity_search',args);
+    assert.equal(out.error,false,JSON.stringify(out));
+    assert.equal(traffic.length,2);
+    assert.equal(traffic[1].url.searchParams.has('startDate'),Object.hasOwn(args,'startDate'));
+    assert.equal(traffic[1].url.searchParams.has('endDate'),Object.hasOwn(args,'endDate'));
+    assert.deepEqual(out.payload.garminPage,{start:0,limit:20,returned:1,mayHaveMore:false,nextStart:null});
+  }
+});
+test('malformed JSON and an invalid activity envelope are explicit data errors',async()=>{
+  const malformed=fixture(()=>new Response('<not-json>'));
+  assert.equal((await call(malformed.w,'garmin_profile_settings')).payload.error,'data_format');
+  const wrongShape=fixture(()=>Response.json({activities:[]}));
+  assert.equal((await call(wrongShape.w,'garmin_activity_search')).payload.error,'data_format');
+});
+test('oversized responses fail explicitly instead of returning a partial document',async()=>{
+  const {w,traffic}=fixture(()=>Response.json({displayName:'X'.repeat(60001)}));
+  const out=await call(w,'garmin_profile_settings');
+  assert.equal(out.error,true);
+  assert.equal(out.payload.error,'response_too_large');
+  assert.equal(Object.hasOwn(out.payload,'data'),false);
   assert.equal(traffic.length,2);
-  assert.equal(traffic[1].method,'GET');
-  assert.equal(traffic[1].url.origin,'https://personal.connectapi.garmin.com');
-  assert.equal(traffic[1].url.pathname,o.path.replace(/\{(\w+)\}/g,(_,n)=>String(parameters[n])));
-  if(dataset==='nutrition')assert.equal(traffic[1].url.searchParams.get('includeMedia'),'false');
-  if(dataset==='activity_original')assert.equal(traffic[1].accept,'*/*');
-  if(dataset==='vo2_max')assert.deepEqual(traffic[1].url.searchParams.getAll('sport'),['RUNNING','CYCLING']);
- });
-}
-test('capabilities require MCP authorization but do not query Garmin',async()=>{
- const {w,traffic}=fixture(()=>Response.json({}));
- const r=await call(w,'garmin_capabilities',{}, {MCP_ACCESS_TOKEN:env.MCP_ACCESS_TOKEN}); assert.equal(r.payload.datasets.length,28);assert.equal(traffic.length,0);
-});
-test('input is constrained before network access',async()=>{
- const {w,traffic}=fixture(()=>Response.json({}));
- for(const [dataset,parameters] of [['__proto__',{}],['activity_detail',{activityId:'../login'}],['sleep_day',{date:'2025-02-29'}],['activity_search',{limit:1000}],['steps',{startDate:'2025-01-01',endDate:'2025-02-01'}],['activity_detail',{activityId:1,raw:true}]]){
-  assert.equal((await call(w,'garmin_personal_data',{dataset,parameters})).error,true);
- }
- assert.equal(traffic.length,0);
-});
-test('projection preserves sports metrics and hides locations and personal fields',async()=>{
- const {w}=fixture(()=>Response.json([{activityId:1,activityName:'hidden',locationName:'hidden',ownerId:123,startLatitude:45,activityType:{typeKey:'lap_swimming'},distance:2000,totalSets:12,activityTrainingLoad:28}]));
- const out=await call(w,'garmin_personal_data',{dataset:'activity_search',parameters:{limit:1}});
- assert.deepEqual(out.payload.data,[{activityId:1,activityType:{typeKey:'lap_swimming'},distance:2000,totalSets:12,activityTrainingLoad:28}]);
- assert.equal(out.payload.garminPage.nextStart,1);
-});
-test('heart-rate samples can be paginated with no account ID',async()=>{
- const {w}=fixture(()=>Response.json({userProfilePK:7,restingHeartRate:49,heartRateValues:[[1000,49],[2000,50],[3000,52]]}));
- const result=await call(w,'garmin_personal_data',{dataset:'heart_rate',parameters:{date:'2025-01-03'},section:'heartRateValues',offset:1,limit:1});
- assert.deepEqual(result.payload.data,[[2000,50]],JSON.stringify(result));assert.equal(result.payload.page.nextOffset,2);
-});
-test('FIT ZIP decodes real binary; two active lengths exclude 50 sec of rests',async()=>{
- const {w}=fixture(()=>new Response(zip));
- const r=await call(w,'garmin_swim_details',{activityId:123,section:'summary'});
- assert.equal(r.error,false,JSON.stringify(r));
- assert.equal(r.payload.data.activeDistanceM,50);assert.equal(r.payload.data.activeSeconds,60);
- assert.equal(r.payload.data.swimPaceSecPer100M,120);assert.equal(r.payload.data.recordedRestSeconds,50);
- assert.equal(fitView(fit).records[0].heartRate,155);
- assert.ok(!JSON.stringify(fitView(fit)).includes('position'));
-});
-test('FIT absent rest and timing are never backfilled; bad CRC and unrelated formats fail',()=>{
- const s=summarizeSwim([{sport:'swimming',subSport:'lapSwimming',poolLength:25,numActiveLengths:3}],[{lengthType:'active',totalTimerTime:30},{lengthType:'active'}]);
- assert.equal(s.state,'partial');assert.equal(s.summary.countUsedForPace,1);assert.equal(s.summary.recordedRestSeconds,null);
- assert.throws(()=>fitView(new Uint8Array([0x50,0x4b,0x03,0x04])));
- const broken=fit.slice();broken[broken.length-1]^=1;assert.throws(()=>fitView(broken),/fit_integrity/);
 });

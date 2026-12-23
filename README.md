@@ -1,136 +1,104 @@
-# Garmin Connect MCP 0.3.0
+# Garmin Connect MCP 0.4.0
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-1473B9?style=for-the-badge)
 ![MCP: Server](https://img.shields.io/badge/MCP-Server-7157D9?style=for-the-badge)
 ![Garmin Connect: Read only](https://img.shields.io/badge/Garmin%20Connect-Read%20only-007CC3?style=for-the-badge)
 ![Cloudflare: Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?style=for-the-badge)
-![Deployment: Self hosted](https://img.shields.io/badge/Deployment-Self%20hosted-2D9B57?style=for-the-badge)
-![GitHub stars](https://img.shields.io/github/stars/VladTepes84/Garmin-MCP?style=for-the-badge)
 
-Read your Garmin Connect data from an AI chat that supports remote MCP. Bring your own account, your own credentials and your own Worker. No dashboard, no always-on computer. The default setup needs no database; optional OAuth uses Workers KV only for login state.
+A single-user, read-only MCP prototype for the official Garmin Connect Personal API. It is designed for a private Cloudflare Worker and Bearer clients such as Vibe. The default setup has no health-data database; optional OAuth uses Workers KV only for authorization state.
 
-**Example:** “Read yesterday’s sleep and HRV and summarize my recent swims. Say which metrics are missing.”
+## Prototype scope
 
-![Architecture: AI client to private Worker to Garmin Connect](docs/architecture.svg)
+`tools/list` exposes exactly four static tools:
 
-[Server setup](#1-deploy-your-server-to-cloudflare-workers) · [ChatGPT setup](docs/OAUTH.md) · [Example chats](#example-chats) · [Security](SECURITY.md)
+| Tool | Official Garmin route | Input |
+| --- | --- | --- |
+| `garmin_profile_settings` | `GET /userprofile-service/userprofile/settings` | None |
+| `garmin_activity_search` | `GET /activitylist-service/activities/search/activities` | Official search filters; `start` and `limit` paginate results |
+| `garmin_sleep_range` | `GET /sleep-service/sleep/dailySleepSummariesByDate` | Required `startDate` and `endDate`, 1–31 inclusive days |
+| `garmin_hrv_range` | `GET /hrv-service/hrv/daily/{fromDate}/{toDate}` | Required `fromDate` and `toDate`, 1–28 inclusive days |
 
-## 1. Deploy your server to Cloudflare Workers
+Activity search defaults to `start=0` and `limit=20`; `limit` accepts 1–99. Its optional start and end dates can be used independently. When both are supplied, the inclusive range is limited to 28 days. See [the API contract](docs/PERSONAL-API.md) for response and pagination behavior.
 
-**You need:** a Garmin Connect account with Personal API access, a Cloudflare account, and Node.js 22+ on your Mac or Windows PC for the one-time setup. After deployment, the server runs on Cloudflare. You can close the terminal and turn off the setup computer. Open ChatGPT in a supported browser to use the connected plugin; your Garmin device syncs to Garmin Connect as usual. There is no shared Garmin server. The project can run within [Workers Free quotas](https://developers.cloudflare.com/workers/platform/pricing/); Garmin access and the AI client have their own eligibility and terms.
+Not exposed in this prototype:
 
-### Download and open the project
+- the generic `garmin_personal_data` selector or `garmin_capabilities`;
+- the old recovery, activity, and swim tools;
+- FIT download or parsing;
+- writes, workouts, training plans, derived scores, trends, or aggregates;
+- nutrition, women's health, and the other catalog datasets.
 
-On GitHub, choose **Code → Download ZIP**, then extract it. Open a shell in the **extracted folder that contains `package.json` and `wrangler.toml`**. If you already have Git, you can clone the repository instead. You do not need Git if you use the ZIP.
+Additional upstream catalog entries and the FIT parser remain in the fork for traceability. Only the four catalog entries above are used, and `worker.mjs` registers no route to the FIT parser.
 
-**macOS:** Open Terminal, type `cd ` (with a trailing space), drag the extracted folder onto Terminal, then press Enter. Run:
+## Data projection and privacy
+
+Each tool has an explicit `full_garmin_json` projection. Within the response bounds below, it preserves the complete JSON supplied by Garmin rather than applying the upstream global redaction filter. This can include account or activity identifiers, display names, activity titles, notes, media URLs, and GPS coordinates when Garmin returns them.
+
+Only request these tools when that exposure is intended. Review Vibe or another client's retention and model-training settings: **no storage in the Worker does not mean no retention by the client**. The Worker does not log health payloads or add a health database.
+
+Responses are bounded to 2 MiB upstream and 60,000 characters in the MCP result. An oversized result returns `response_too_large`; no truncated document is presented as complete.
+
+## Garmin credential lifecycle
+
+Garmin access tokens are valid for 24 hours or until the Personal API key expires, whichever occurs first. Garmin does not provide refresh tokens.
+
+The Worker automatically exchanges the Personal API key for a new access token when the cached JWT has less than one hour remaining. It also renews after a Garmin `401` or a key rotation. The in-memory session contains the token, its JWT expiration, and a SHA-256 fingerprint used to detect key rotation; it does not contain the raw Garmin key. There is no automatic retry of a failed data call.
+
+Manual work is therefore not needed every 24 hours. It is needed when the Personal API key itself expires, is revoked, or is lost. Garmin keys can be created with a 30-day, 90-day, 180-day, or one-year expiration. Replace the Worker secret when renewing the key. See [Garmin's FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq/).
+
+## Deploy it yourself
+
+No deployment is performed by this branch's automated tests. To try the prototype, you need a Garmin Personal API key, a Cloudflare account, and Node.js 22 or newer.
+
+1. Install with `npm ci`.
+2. Change `name` in `wrangler.toml` to an unused Worker name in your Cloudflare account.
+3. Deploy with `npx wrangler@4.170.0 deploy`.
+4. Add two Cloudflare secrets:
+
+| Secret | Value |
+| --- | --- |
+| `GARMIN_API_KEY` | Your Garmin Personal API key |
+| `MCP_ACCESS_TOKEN` | A separate random Bearer token for MCP clients |
+
+Keep both values out of Git, prompts, command arguments, screenshots, and logs. The endpoint is `<worker-origin>/mcp`. Anonymous requests are denied. Browser origins are rejected unless explicitly listed in `MCP_ALLOWED_ORIGINS`; clients that send no `Origin` header can use Bearer authentication directly.
+
+Optional ChatGPT OAuth instructions remain in [docs/OAUTH.md](docs/OAUTH.md). OAuth does not add any tools beyond the four listed above.
+
+## Connect and validate Vibe
+
+Follow [the client guide](docs/CLIENTS.md). Use the MCP access token, never the Garmin key, as the Bearer credential.
+
+Live Vibe compatibility has **not** been established by this branch. Before real use:
+
+1. Test Vibe on Android first, then macOS if available.
+2. Record the MCP protocol version actually negotiated.
+3. Verify that exactly four tools are visible and that permissions can be granted or revoked separately.
+4. Compare profile, activity, sleep, and HRV results with your authorized Garmin Connect account.
+5. Confirm field coverage, date limits, pagination, and Cloudflare Free CPU, memory, and subrequest usage.
+
+## Errors and missing data
+
+- Empty bodies, `null`, empty arrays, and empty objects return `state: "no_data"`.
+- A real zero remains numeric `0` and is not converted to `no_data`.
+- Invalid MCP Bearer credentials receive HTTP 401 before any Garmin call.
+- Garmin `401`, `429`, and `5xx` responses are sanitized and are not retried silently.
+- Malformed upstream JSON returns `data_format`.
+- Activity pagination returns `garminPage.mayHaveMore` and a possible `nextStart`; a full page does not prove that another record exists.
+
+## Tests and current validation status
 
 ```sh
-node --version
-npm ci
+npm ci --ignore-scripts
+npm test
+npm run test:oauth
 ```
 
-**Windows:** Open the extracted folder in File Explorer, type `powershell` in the address bar and press Enter. Run:
+The tests use synthetic JWTs, Garmin responses, and credentials. They cover the four routes, complete-field preservation, schemas, `no_data` versus zero, pagination, token renewal and rotation, Bearer rejection, origin checks, and sanitized non-retried upstream errors.
 
-```powershell
-node --version
-npm.cmd ci
-```
+`npm run smoke -- <worker-mcp-url>` checks anonymous rejection and, in an interactive terminal, authenticated discovery of the four tools without reading health data.
 
-Use [Node.js](https://nodejs.org/en/download) 22 or newer. If `node` is not recognized or is older than 22, install/update Node.js, then reopen your shell. In PowerShell, using `npm.cmd` and `npx.cmd` selects the Windows command wrappers; you don't need to change your execution policy.
+These checks are not live Garmin, Vibe Android, Vibe macOS, or Cloudflare quota certification. Upstream compatibility claims for the former five-tool interface do not apply to this prototype.
 
-### Deploy to Cloudflare
+## Status and license
 
-Open `wrangler.toml` in a text editor. Change only `name` to an unused Worker name in your account, for example `garmin-mcp-my-setup`. Save the file.
-
-**macOS Terminal**
-
-```sh
-npx wrangler@4.170.0 login
-npx wrangler@4.170.0 deploy
-```
-
-**Windows PowerShell**
-
-```powershell
-npx.cmd wrangler@4.170.0 login
-npx.cmd wrangler@4.170.0 deploy
-```
-
-Approve Cloudflare's login prompt in your browser. Wrangler prints a URL such as `https://your-worker.your-subdomain.workers.dev`. Save it and append `/mcp` to get your MCP URL. Use that URL, not a localhost URL or the Cloudflare dashboard address.
-
-### Add two secrets
-
-1. Read the [Garmin Personal API instructions](https://developer.garmin.com/gc-developer-program/personal/personal-api/) and create a key in [Garmin Connect](https://connect.garmin.com/app/settings/personalApiToken).
-2. Generate a separate MCP token: use your password manager, or run `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` in a private terminal. Use a fresh value, not your Garmin key.
-3. In **Cloudflare → Workers & Pages → your Worker → Settings → Variables and Secrets**, add the entries below as **Secret** values and save/deploy the change. See [Cloudflare's secret setup](https://developers.cloudflare.com/workers/configuration/secrets/) if the dashboard labels differ.
-
-| Secret name | Value |
-| --- | --- |
-| `GARMIN_API_KEY` | The key you created in Garmin Connect. Only the Worker needs it. |
-| `MCP_ACCESS_TOKEN` | The separate random token you generated. Bearer clients use this value. |
-
-Store the values privately. Do not put them in `wrangler.toml`, GitHub, screenshots, command arguments, or chat messages. The server denies anonymous MCP requests.
-
-## 2. Connect an AI client
-
-- **ChatGPT:** follow the [step-by-step OAuth setup](docs/OAUTH.md). Your ChatGPT account or workspace must be allowed to create custom MCP plugins.
-- **Claude Code, Gemini CLI, Codex or another Streamable HTTP client:** follow the [client setup guide](docs/CLIENTS.md) and use your MCP URL and separate bearer token. Client support varies.
-
-## 3. Verify that it works
-
-**Optional terminal check (macOS/Linux only):** run `npm run smoke -- https://your-worker.your-subdomain.workers.dev/mcp` with your own URL. The first check should report that anonymous access was denied. Enter the **MCP access token** at the hidden prompt to verify that all five tools are discoverable; this does not read health data. The terminal checker uses Bash. On Windows, skip it and do the chat check below; Bash or WSL is not required for setup or use. Opening the endpoint in a browser is not a connection test.
-
-Then open a fresh chat with the connected plugin and ask: **“@Garmin, list the available datasets, then read my sleep for [a date you know is synced].”** The catalog check should list 28 documented reads. A successful sleep lookup verifies the separate connection to Garmin. Missing values can be normal; do not treat them as zero.
-
-Optional source tests use synthetic data and work with Node.js on either platform: `npm test` and `npm run test:oauth` on macOS, or `npm.cmd test` and `npm.cmd run test:oauth` in Windows PowerShell.
-
-## What it can read
-
-| Tool | Returns |
-| --- | --- |
-| `garmin_recovery` | Nightly HRV, weekly average and personal baseline fields; sleep duration, score and stages; resting heart rate. Each field is returned only if Garmin supplies it. |
-| `garmin_activities` | Up to 20 recent activities in the requested date range. Returned fields can include duration, distance, speed or pace, elevation, heart rate, power, swim metrics and aerobic/anaerobic Training Effect when recorded. |
-| `garmin_capabilities` | Catalog of all 28 documented read-only Personal API endpoints, plus supported parameters and limits. |
-| `garmin_personal_data` | One selected dataset at a time: activities, sleep, HRV, heart rate, Body Battery, stress, VO₂max, SpO₂, nutrition, hydration, weight and more. Date and paging limits vary. |
-| `garmin_swim_details` | Pool lengths, active pace, recorded rests and timer events in separate views. |
-
-The two original tools still cover **1–28 days** per call, with at most **20 activities** through `garmin_activities`. Use `garmin_personal_data` with `activity_search` to page through larger results. See [the full API catalog and swim examples](docs/PERSONAL-API.md).
-
-No GPS coordinates, direct profile identifiers, activity titles, notes, health-data database or training-plan writes. The FIT reader extracts recorded swim lengths and session, lap, record, event and strength data where present. Recorded idle intervals are shown separately; missing pauses are not inferred. It does not expose raw FIT files. Matching proprietary readiness scores are not implemented. Missing data can reflect Garmin coverage or an API error; it is not zero. Not a medical assessment.
-
-## Example chats
-
-Recreated English ChatGPT conversations in light mode, using **synthetic data**. They show how ChatGPT can present Garmin MCP results. None of the images is a capture of a live account. See [verified compatibility](#verified-compatibility) for live testing details.
-
-| Morning recovery | Seven-day HRV trend |
-| --- | --- |
-| [![Example ChatGPT recovery report with sleep stages and overnight HRV](docs/screenshots/recovery.svg)](docs/screenshots/recovery.svg) | [![Example ChatGPT chart of seven nights of HRV](docs/screenshots/hrv.svg)](docs/screenshots/hrv.svg) |
-
-| Recent workouts | Pool swim: active pace versus rests |
-| --- | --- |
-| [![Example ChatGPT table of Garmin workouts](docs/screenshots/activities.svg)](docs/screenshots/activities.svg) | [![Example ChatGPT swim report with individual lengths and separate rests](docs/screenshots/pool.svg)](docs/screenshots/pool.svg) |
-
-### Remote connection
-
-[![Example ChatGPT check of a remote Cloudflare Worker and a Garmin dataset](docs/screenshots/cloud.svg)](docs/screenshots/cloud.svg)
-
-## Verified compatibility
-
-- **ChatGPT:** a reference deployment was verified in ChatGPT with live Garmin data; discovery listed 28 endpoints. The FIT parser was also tested with a real pool activity. Not every endpoint has been verified with live records. The public OAuth integration tests use synthetic data. Availability depends on your ChatGPT account.
-- **Other MCP clients:** the default endpoint supports Streamable HTTP and Bearer authentication. The [client guide](docs/CLIENTS.md) explains how to try it; Claude and Gemini are not certified end to end.
-
-## Troubleshooting
-
-| Symptom | Check |
-| --- | --- |
-| The client lists no tools | Confirm the HTTPS endpoint ends in `/mcp`, your client supports Streamable HTTP, and authentication has completed. |
-| HTTP 401 | For Bearer mode, check the separate MCP token. For OAuth mode, disconnect and reconnect if the session has expired. |
-| Tools are listed but data is missing | Check the Garmin key, select a known date with synced data and try a single source. Some metrics depend on device and activity type. |
-| Fewer than expected activities | Use a smaller date window. Use the paginated activity search for longer histories. |
-
-The AI client receives the metrics you request. Review its privacy and data retention settings; the server does not retain health records. This project provides data, not a medical assessment or training prescription.
-
-## Status and scope
-
-Unofficial personal-use integration. Not affiliated with Garmin or any AI provider. The MIT license covers this code, not Garmin APIs, Garmin data, or trademarks. Read [SECURITY.md](SECURITY.md) before deploying or choosing a client.
+Unofficial personal-use integration. Not affiliated with Garmin or any AI provider. Garmin Personal API use is personal and non-commercial. The MIT license covers this code, not Garmin APIs, data, or trademarks. Read [SECURITY.md](SECURITY.md) before deploying.
