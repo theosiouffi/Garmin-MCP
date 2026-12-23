@@ -1,0 +1,70 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A single-user, read-only MCP server for Garmin Connect (Personal API), deployed as a Cloudflare Worker. Plain ES modules (`.mjs`), no build step, no TypeScript, no linter. Node 22+. Docs and code comments are English-only.
+
+## Commands
+
+```sh
+npm ci                      # CI uses: npm ci --ignore-scripts
+npm test                    # node --test worker.test.mjs personal.test.mjs
+npm run test:oauth          # oauth.test.mjs; needs the cloudflare:workers shim loaded via --import
+node --test --test-name-pattern="<name>" worker.test.mjs   # single test
+npm run smoke -- https://<worker>/mcp                      # live check against a deployment (Bash, prompts for token)
+npx wrangler@4.170.0 deploy                                # Bearer-only deploy (wrangler.toml)
+npx wrangler@4.170.0 deploy --config wrangler.oauth.toml   # OAuth deploy
+```
+
+Wrangler is pinned to 4.170.0 in the docs; keep that consistent if you touch them. `oauth.test.mjs` must run through `npm run test:oauth`, because `scripts/test-workers-shim.mjs` stubs `cloudflare:workers` and plain `node --test` fails on the import.
+
+## Architecture
+
+Two entrypoints share one core:
+
+- **`worker.mjs`** is the Bearer-mode Worker (`wrangler.toml`). `createWorker(upstream)` returns `{fetch}`, a hand-rolled JSON-RPC MCP handler. It does not use an MCP SDK. It serves only `POST /mcp` over plain JSON (no SSE). It handles `initialize`, `server/discover`, `ping`, `tools/list` and `tools/call`. `upstream` is injectable, and the tests use it to mock Garmin. The module-level `session` caches the Garmin access token for 1 hour in memory.
+- **`oauth.mjs`** is the OAuth-mode Worker (`wrangler.oauth.example.toml`, copied locally to the gitignored `wrangler.oauth.toml`). It wraps `@cloudflare/workers-oauth-provider` for ChatGPT, with consent restricted to ChatGPT callback URLs and a pairing-code form. `/mcp` requests carrying the static `MCP_ACCESS_TOKEN` bypass OAuth and go straight to `worker.mjs`, so Bearer clients keep working. KV (`OAUTH_KV`) holds only auth state.
+
+Tools are split across two layers:
+
+- The original `garmin_recovery` and `garmin_activities` live in `worker.mjs`. They call fixed endpoints and filter responses through the `trim()` allowlist (`fields`, `containers` and `enumValues` sets). That allowlist is the privacy filter that drops identifiers, GPS and free text. New fields must be added to it deliberately.
+- `garmin_capabilities`, `garmin_personal_data` and `garmin_swim_details` live in `personal.mjs`, dispatched through `extendedRead`. `personal-catalog.mjs` is the generated-looking catalog of the 28 Personal API endpoints (path, params, `limitDays`, response schema), checked against Garmin's public Swagger. `personal.mjs` validates arguments against it (`buildRequest`) and reshapes output. `fit.mjs` parses `activity_original` FIT downloads with `@garmin/fitsdk` and `fflate` into views (summary, lengths, records and so on) without exposing raw FIT data. `FIT_LIMIT` caps download size.
+
+Garmin auth is a two-step flow in `access()`. The `GARMIN_API_KEY` is exchanged (POST, `ApiKey` scheme) for a short-lived token, which is then sent as `Bearer` on GETs. A 401 clears the cached session.
+
+## Constraints to preserve
+
+- **Read-only and privacy-filtered.** The only non-GET upstream call is the token exchange. Requests go only to the fixed `personal.connectapi.garmin.com` host and catalog paths, with `redirect:"manual"`. Do not return GPS, profile identifiers, or activity titles or notes.
+- **Bounded everything.** Request bodies are capped at 16 KB, upstream bodies at 2 MB, and upstream calls time out at 7 s (12 s for FIT). Use `boundedBody` and the existing limits rather than `res.text()`.
+- **Constant-time secret comparison** (SHA-256 digest then XOR loop) for tokens. Reuse `authorized` or `sameSecret`.
+- **Error codes are allowlisted** by regex before being returned to clients. Don't leak raw upstream error text. Add new codes to the regex.
+- **Missing data is not zero.** Tools report absent fields as absent, and `unavailable` is a separate map in responses.
+- Secrets (`GARMIN_API_KEY`, `MCP_ACCESS_TOKEN`, `OAUTH_PAIRING_CODE`) live only in Cloudflare Worker secrets. Never put them in `wrangler*.toml`. Only variable names go in `.env.example`.
+- Tool counts and endpoint counts (5 tools, 28 reads) and the version `0.3.0` are repeated in the README, docs, `worker.mjs` (`serverInfo`) and `package.json`. Update them together.
+
+## Vibe implements - you think
+
+Delegate code, tests and docs to Mistral Vibe. You plan, answer its questions,
+review and run tests. Make changes under 10 lines in one file yourself.
+Start from a clean `git status`. Write each message to `.vibe-work/msg.md`.
+
+1. ASK (Vibe cannot edit):
+   `vibe --prompt-file .vibe-work/msg.md --trust --approval-policy ask --max-turns 30 --max-price 1 --time-limit 900 </dev/null`
+   Send the goal, files, constraints and acceptance criteria. End with: "Do not
+   edit. Reply with your plan, and numbered questions with your default answer."
+2. Answer from the code and our conversation. Ask me about scope, product
+   behaviour, dependencies, data or security.
+3. WRITE (Vibe can edit, same session):
+   `vibe --prompt-file .vibe-work/msg.md --continue --trust --approval-policy accept-edits --max-turns 30 --max-price 1 --time-limit 900 </dev/null`
+   Send the answers. End with: "List deviations from the plan, anything you are
+   unsure of, and open questions."
+4. Review `git diff` and new files, and run the tests. Send specific failures
+   back with step 3. Maximum 3 rounds, then report to me.
+
+Run both in the background. Never use `--yolo`. Do not commit until I approve.
+
+## Docs
+
+`README.md` covers deployment and the tool table. `docs/OAUTH.md` covers ChatGPT setup, `docs/CLIENTS.md` covers other MCP clients, `docs/PERSONAL-API.md` covers the endpoint catalog, and `SECURITY.md` covers the threat model. Setup instructions give both macOS (`npx`) and Windows (`npx.cmd`) variants, so keep both when editing them.
