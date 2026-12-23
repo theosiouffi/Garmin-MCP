@@ -64,6 +64,8 @@ Keep both values out of Git, prompts, command arguments, screenshots, and logs. 
 
 Optional ChatGPT OAuth instructions remain in [docs/OAUTH.md](docs/OAUTH.md). OAuth does not add any tools beyond the four listed above.
 
+For a separated preview with user-managed secrets, device validation, evidence templates, and cleanup steps, follow [the private preview runbook](docs/PREVIEW.md). Its `workers.dev` hostname is publicly reachable but requires Bearer authentication; it is not a private network.
+
 ## Connect and validate Vibe
 
 Follow [the client guide](docs/CLIENTS.md). Use the MCP access token, never the Garmin key, as the Bearer credential.

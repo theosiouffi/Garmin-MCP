@@ -9,3 +9,4 @@ node_modules/
 *.log
 
 wrangler.oauth.toml
+wrangler.preview.toml
