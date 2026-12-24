@@ -29,8 +29,10 @@ Two entrypoints share one core:
 
 Tools are split across two layers:
 
-- The original `garmin_recovery` and `garmin_activities` live in `worker.mjs`. They call fixed endpoints and filter responses through the `trim()` allowlist (`fields`, `containers` and `enumValues` sets). That allowlist is the privacy filter that drops identifiers, GPS and free text. New fields must be added to it deliberately.
-- `garmin_capabilities`, `garmin_personal_data` and `garmin_swim_details` live in `personal.mjs`, dispatched through `extendedRead`. `personal-catalog.mjs` is the generated-looking catalog of the 28 Personal API endpoints (path, params, `limitDays`, response schema), checked against Garmin's public Swagger. `personal.mjs` validates arguments against it (`buildRequest`) and reshapes output. `fit.mjs` parses `activity_original` FIT downloads with `@garmin/fitsdk` and `fflate` into views (summary, lengths, records and so on) without exposing raw FIT data. `FIT_LIMIT` caps download size.
+- All five tools share one request and privacy path. `personal-catalog.mjs` is the catalog of the 28 Personal API endpoints (path, params, `limitDays`, response schema), checked against Garmin's public Swagger. Don't edit it by hand. `buildRequest` validates arguments against it. `project()` in `personal.mjs` is **the only privacy filter**: it keeps only schema-declared fields that pass the `privateField` blocklist, and `additionalProperties` maps with identifier-shaped keys (at most 200 entries).
+- `garmin_recovery` and `garmin_activities` (in `worker.mjs`) map to the `sleep_range`, `hrv_range`, `daily_summaries`/`heart_rate` and `activity_search` datasets. After `project()`, they apply `trim()` (the `fields`, `containers` and `enumValues` sets) to keep the output compact. `trim()` exists for size, not privacy. A non-empty Garmin body that projects to nothing is reported as `unavailable[kind] = "unrecognized_response"`. Recovery sources run in parallel, and `access()` shares one in-flight token exchange between them.
+- `garmin_capabilities`, `garmin_personal_data` and `garmin_swim_details` are dispatched through `extendedRead` in `personal.mjs`, which returns `{body, meta}`. `fit.mjs` is loaded lazily (`await import`) and decodes `activity_original` into **one** view per call (`fitViews`). The first `section` segment picks the view. `FIT_LIMIT` lives in `personal.mjs`.
+- Every tool result goes through `output()` in `worker.mjs`. It converts arrays of 5 or more objects into `{columns, rows}`, drops null properties, serialises once, and caps the result at 24,000 characters, returning `response_too_large` with sections and a hint when over. Errors go through `toolError()`, which returns `{error, hint, parameter?, allowed?}` from the fixed `HINTS` table.
 
 Garmin auth is a two-step flow in `access()`. The `GARMIN_API_KEY` is exchanged (POST, `ApiKey` scheme) for a short-lived token, which is then sent as `Bearer` on GETs. A 401 clears the cached session.
 
@@ -39,10 +41,11 @@ Garmin auth is a two-step flow in `access()`. The `GARMIN_API_KEY` is exchanged 
 - **Read-only and privacy-filtered.** The only non-GET upstream call is the token exchange. Requests go only to the fixed `personal.connectapi.garmin.com` host and catalog paths, with `redirect:"manual"`. Do not return GPS, profile identifiers, or activity titles or notes.
 - **Bounded everything.** Request bodies are capped at 16 KB, upstream bodies at 2 MB, and upstream calls time out at 7 s (12 s for FIT). Use `boundedBody` and the existing limits rather than `res.text()`.
 - **Constant-time secret comparison** (SHA-256 digest then XOR loop) for tokens. Reuse `authorized` or `sameSecret`.
-- **Error codes are allowlisted** by regex before being returned to clients. Don't leak raw upstream error text. Add new codes to the regex.
+- **Error codes are allowlisted** by regex (`ERROR_CODE` and the `unavailable` classifier in `worker.mjs`) before being returned to clients. Don't leak raw upstream error text. Add new codes to the regex and to `HINTS`.
+- **Workers Free plan:** 10 ms CPU per request. Keep CPU-heavy work, especially FIT decoding, limited to what the call asked for.
 - **Missing data is not zero.** Tools report absent fields as absent, and `unavailable` is a separate map in responses.
 - Secrets (`GARMIN_API_KEY`, `MCP_ACCESS_TOKEN`, `OAUTH_PAIRING_CODE`) live only in Cloudflare Worker secrets. Never put them in `wrangler*.toml`. Only variable names go in `.env.example`.
-- Tool counts and endpoint counts (5 tools, 28 reads) and the version `0.3.0` are repeated in the README, docs, `worker.mjs` (`serverInfo`) and `package.json`. Update them together.
+- Tool counts and endpoint counts (5 tools, 28 reads) and the version `0.4.0` are repeated in the README, docs, `worker.mjs` (`serverInfo`) and `package.json`. Update them together.
 
 ## Vibe implements - you think
 

@@ -1,7 +1,7 @@
 import {Decoder,Stream} from '@garmin/fitsdk';
 import {unzipSync} from 'fflate';
+import {FIT_LIMIT,fitViews} from './personal.mjs';
 
-export const FIT_LIMIT=4*1024*1024;
 const metric=(x)=>typeof x==='number'&&Number.isFinite(x)&&x>=0?x:null;
 const validDate=(x)=>x instanceof Date&&Number.isFinite(+x)?x.toISOString():null;
 const positive=(x)=>metric(x)>0?x:null;
@@ -90,15 +90,18 @@ export function summarizeSwim(sessions,lengths,events=[]){
     sessions:bySession.map(s=>s.result),activeLengths:active,restIntervals:rest,unclassifiedLengths:bySession.flatMap(s=>s.unknown),
     timerEvents:safeRows(events.filter(e=>e.event==='timer'))};
 }
-export function fitView(bytes){
+export function fitView(bytes,view){
+  if(!fitViews.includes(view))throw Error('invalid_section');
   const file=unwrap(bytes);
   const decoder=new Decoder(Stream.fromArrayBuffer(file.buffer.slice(file.byteOffset,file.byteOffset+file.byteLength)));
   if(!decoder.isFIT()||!decoder.checkIntegrity())throw Error('fit_integrity');
-  const {messages:m,errors}=decoder.read({decodeMemoGlobs:false,mergeHeartRates:true,includeUnknownData:false});
+  const {messages:m,errors}=decoder.read({decodeMemoGlobs:false,mergeHeartRates:view==='records',includeUnknownData:false});
   if(errors.length)throw Error('fit_decode_failed');
   const sessions=m.sessionMesgs??[],lengths=m.lengthMesgs??[],events=m.eventMesgs??[];
+  if(view==='swim')return summarizeSwim(sessions,lengths,events);
   const byCategory={sessions,laps:m.lapMesgs,lengths,records:m.recordMesgs,events,sets:m.setMesgs,
     devices:m.deviceInfoMesgs,zones:[...(m.timeInZoneMesgs??[]),...(m.hrZoneMesgs??[]),...(m.powerZoneMesgs??[])],
     activity:m.activityMesgs,strengthExercises:m.exerciseTitleMesgs};
-  return {summary:{format:'FIT',counts:Object.fromEntries(Object.entries(byCategory).map(([k,v])=>[k,v?.length??0])),source:'Garmin original activity; measured fields only'},...Object.fromEntries(Object.entries(byCategory).map(([k,v])=>[k,safeRows(v)])),swim:summarizeSwim(sessions,lengths,events)};
+  if(view==='summary')return {format:'FIT',counts:Object.fromEntries(Object.entries(byCategory).map(([k,v])=>[k,v?.length??0])),source:'Garmin original activity; measured fields only'};
+  return safeRows(byCategory[view]);
 }

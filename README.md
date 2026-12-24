@@ -1,4 +1,4 @@
-# Garmin Connect MCP 0.3.0
+# Garmin Connect MCP 0.4.0
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-1473B9?style=for-the-badge)
 ![MCP: Server](https://img.shields.io/badge/MCP-Server-7157D9?style=for-the-badge)
@@ -91,8 +91,8 @@ Optional source tests use synthetic data and work with Node.js on either platfor
 | --- | --- |
 | `garmin_recovery` | Nightly HRV, weekly average and personal baseline fields; sleep duration, score and stages; resting heart rate. Each field is returned only if Garmin supplies it. |
 | `garmin_activities` | Up to 20 recent activities in the requested date range. Returned fields can include duration, distance, speed or pace, elevation, heart rate, power, swim metrics and aerobic/anaerobic Training Effect when recorded. |
-| `garmin_capabilities` | Catalog of all 28 documented read-only Personal API endpoints, plus supported parameters and limits. |
-| `garmin_personal_data` | One selected dataset at a time: activities, sleep, HRV, heart rate, Body Battery, stress, VO₂max, SpO₂, nutrition, hydration, weight and more. Date and paging limits vary. |
+| `garmin_capabilities` | Catalog of all 28 documented read-only Personal API endpoints. Without arguments it returns a compact index (dataset, max range, required parameters); pass `dataset` for one endpoint's full parameter list. |
+| `garmin_personal_data` | One selected dataset at a time: activities, sleep, HRV, heart rate, Body Battery, stress, VO₂max, SpO₂, nutrition, hydration, weight and more. Required parameters are listed in the tool description. Date and paging limits vary. FIT downloads (`activity_original`) return one of 12 views: `summary`, `sessions`, `laps`, `lengths`, `records`, `events`, `sets`, `devices`, `zones`, `activity`, `strengthExercises`, `swim`. |
 | `garmin_swim_details` | Pool lengths, active pace, recorded rests and timer events in separate views. |
 
 The two original tools still cover **1–28 days** per call, with at most **20 activities** through `garmin_activities`. Use `garmin_personal_data` with `activity_search` to page through larger results. See [the full API catalog and swim examples](docs/PERSONAL-API.md).

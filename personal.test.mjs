@@ -46,7 +46,7 @@ for(const [dataset,o] of Object.entries(catalog)){
 }
 test('capabilities require MCP authorization but do not query Garmin',async()=>{
  const {w,traffic}=fixture(()=>Response.json({}));
- const r=await call(w,'garmin_capabilities',{}, {MCP_ACCESS_TOKEN:env.MCP_ACCESS_TOKEN}); assert.equal(r.payload.datasets.length,28);assert.equal(traffic.length,0);
+ const r=await call(w,'garmin_capabilities',{}, {MCP_ACCESS_TOKEN:env.MCP_ACCESS_TOKEN}); assert.equal(r.payload.datasets.rows.length,28);assert.equal(traffic.length,0);
 });
 test('input is constrained before network access',async()=>{
  const {w,traffic}=fixture(()=>Response.json({}));
@@ -72,12 +72,83 @@ test('FIT ZIP decodes real binary; two active lengths exclude 50 sec of rests',a
  assert.equal(r.error,false,JSON.stringify(r));
  assert.equal(r.payload.data.activeDistanceM,50);assert.equal(r.payload.data.activeSeconds,60);
  assert.equal(r.payload.data.swimPaceSecPer100M,120);assert.equal(r.payload.data.recordedRestSeconds,50);
- assert.equal(fitView(fit).records[0].heartRate,155);
- assert.ok(!JSON.stringify(fitView(fit)).includes('position'));
+ assert.equal(fitView(fit,'records')[0].heartRate,155);
+ assert.ok(!JSON.stringify(fitView(fit,'records')).includes('position'));
 });
 test('FIT absent rest and timing are never backfilled; bad CRC and unrelated formats fail',()=>{
  const s=summarizeSwim([{sport:'swimming',subSport:'lapSwimming',poolLength:25,numActiveLengths:3}],[{lengthType:'active',totalTimerTime:30},{lengthType:'active'}]);
  assert.equal(s.state,'partial');assert.equal(s.summary.countUsedForPace,1);assert.equal(s.summary.recordedRestSeconds,null);
- assert.throws(()=>fitView(new Uint8Array([0x50,0x4b,0x03,0x04])));
- const broken=fit.slice();broken[broken.length-1]^=1;assert.throws(()=>fitView(broken),/fit_integrity/);
+ assert.throws(()=>fitView(new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]),'summary'),/fit_format/);
+ assert.throws(()=>fitView(new Uint8Array([0x50,0x4b,0x03,0x04]),'summary'),/fit_archive_invalid/);
+ const broken=fit.slice();broken[broken.length-1]^=1;assert.throws(()=>fitView(broken,'summary'),/fit_integrity/);
+});
+test('capabilities compact index, single dataset entry and unknown dataset',async()=>{
+ const {w,traffic}=fixture(()=>Response.json({}));
+ const all=await call(w,'garmin_capabilities',{});
+ assert.equal(all.error,false);
+ assert.deepEqual(all.payload.datasets.columns,['dataset','maxInclusiveDays','required']);
+ assert.equal(all.payload.datasets.rows.length,28);
+ const hrv=all.payload.datasets.rows.find(r=>r[0]==='hrv_range');
+ assert.deepEqual(hrv,['hrv_range',28,['fromDate','toDate']]);
+ assert.ok(all.payload.notes.length>0);
+ assert.ok(!JSON.stringify(all.payload).includes('/hrv-service'));
+ const one=await call(w,'garmin_capabilities',{dataset:'hrv_range'});
+ assert.equal(one.error,false);
+ assert.equal(one.payload.endpoint,'/hrv-service/hrv/daily/{fromDate}/{toDate}');
+ assert.deepEqual(one.payload.parameters.map(p=>p.name),['fromDate','toDate']);
+ assert.ok(one.payload.parameters.every(p=>p.required===true));
+ const bad=await call(w,'garmin_capabilities',{dataset:'nope'});
+ assert.equal(bad.error,true);
+ assert.equal(bad.payload.error,'invalid_dataset');
+ assert.ok(bad.payload.allowed.includes('hrv_range'));
+ assert.equal(traffic.length,0);
+});
+test('activity_original without section returns summary and views; section lengths returns only lengths',async()=>{
+ const {w}=fixture(()=>new Response(zip));
+ const s=await call(w,'garmin_personal_data',{dataset:'activity_original',parameters:{activityId:123}});
+ assert.equal(s.error,false,JSON.stringify(s));
+ assert.equal(s.payload.data.format,'FIT');
+ assert.equal(s.payload.data.counts.lengths,3);
+ assert.deepEqual(s.payload.views,['summary','sessions','laps','lengths','records','events','sets','devices','zones','activity','strengthExercises','swim']);
+ const l=await call(w,'garmin_personal_data',{dataset:'activity_original',parameters:{activityId:123},section:'lengths'});
+ assert.equal(l.error,false,JSON.stringify(l));
+ assert.equal(l.payload.data.length,3);
+ assert.ok(l.payload.data.every(r=>typeof r.lengthType==='string'));
+ assert.equal(l.payload.views,undefined);
+ const text=JSON.stringify(l.payload);
+ assert.ok(!text.includes('"records"'));
+ assert.ok(!text.includes('swimPaceSecPer100M'));
+});
+test('sleep score map: overall score survives, bad keys and private keys are dropped',async()=>{
+ const body=[{calendarDate:'2026-12-06',sleepTimeSeconds:25700,sleepScores:{overall:{value:82,qualifierKey:'good'},'bad-key!':{value:1},userProfilePK:{value:7}}}];
+ const {w}=fixture(()=>Response.json(body));
+ const rec=await call(w,'garmin_recovery',{startDate:'2026-12-01',endDate:'2026-12-06',metric:'sleep'});
+ assert.equal(rec.error,false,JSON.stringify(rec));
+ assert.equal(rec.payload.data.sleep[0].sleepScores.overall.value,82);
+ assert.equal(rec.payload.data.sleep[0].sleepScores.overall.qualifierKey,'good');
+ const pd=await call(w,'garmin_personal_data',{dataset:'sleep_range',parameters:{startDate:'2026-12-01',endDate:'2026-12-06'}});
+ assert.equal(pd.error,false,JSON.stringify(pd));
+ assert.equal(pd.payload.data[0].sleepScores.overall.value,82);
+ for(const out of [rec,pd]){
+  const text=JSON.stringify(out.payload);
+  assert.ok(!text.includes('bad-key!'));
+  assert.ok(!text.includes('userProfilePK'));
+ }
+});
+test('private fields nested inside map values are removed',async()=>{
+ const body=[{calendarDate:'2026-12-06',sleepScores:{overall:{value:82,qualifierKey:'good',latitude:45,userProfilePK:7}}}];
+ const {w}=fixture(()=>Response.json(body));
+ const r=await call(w,'garmin_personal_data',{dataset:'sleep_range',parameters:{startDate:'2026-12-01',endDate:'2026-12-06'}});
+ assert.equal(r.error,false,JSON.stringify(r));
+ assert.deepEqual(r.payload.data[0].sleepScores.overall,{value:82,qualifierKey:'good'});
+});
+test('map entries are capped at 200 per object',async()=>{
+ const values={};for(let i=0;i<250;i++)values['k'+i]=i;
+ const {w}=fixture(()=>Response.json([{calendarDate:'2025-01-03',values}]));
+ const r=await call(w,'garmin_personal_data',{dataset:'stress',parameters:{startDate:'2025-01-01',endDate:'2025-01-03'}});
+ assert.equal(r.error,false,JSON.stringify(r));
+ assert.equal(Object.keys(r.payload.data[0].values).length,200);
+ assert.equal(r.payload.data[0].values.k0,0);
+ assert.equal(r.payload.data[0].values.k199,199);
+ assert.equal(r.payload.data[0].values.k200,undefined);
 });

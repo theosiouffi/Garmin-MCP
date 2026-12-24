@@ -7,7 +7,7 @@
 - **Women's health (2):** cycle summary and detailed cycle day, only by direct request. No background collection.
 - **Profile (1):** profile settings with direct identifiers omitted.
 
-The new tools are additive: `garmin_capabilities` lists the catalog and accepted parameters; `garmin_personal_data` selects one read-only dataset; `garmin_swim_details` reads a pool swim by Garmin activity identifier. The original `garmin_recovery` and `garmin_activities` keep their behavior. The API key exchange is internal and never exposed as a tool. No unofficial endpoints are used.
+Five tools share one catalog path: `garmin_capabilities` lists the catalog and accepted parameters (pass `dataset` for one endpoint's full parameter list, otherwise a compact index of dataset, max range and required parameters); `garmin_personal_data` selects one read-only dataset; `garmin_swim_details` reads a pool swim by Garmin activity identifier. The original `garmin_recovery` and `garmin_activities` are built on the same catalog projection, so their returned field names follow the catalog schemas. The API key exchange is internal and never exposed as a tool. No unofficial endpoints are used.
 
 Example arguments:
 
@@ -20,6 +20,14 @@ Example arguments:
 ```
 
 Use a returned activity identifier, not the example ID, on your own deployment. For the swim total use section `summary`; for pauses use `restIntervals`; separate timer stops are listed as `timerEvents`. The time attributed to active lengths uses the FIT timer field when present (elapsed-time fallback); pace uses only lengths with both time and a valid pool distance. Idle lengths are counted separately. Missing or ambiguous lengths are not silently filled. For JSON charts such as `heartRateValues`, use the section selector and offset/limit. Garmin activity pagination uses the inner parameters `start` and `limit`, with `garminPage.nextStart` provided when a further page might exist. Paginators have bounds, and older ranges may require separate requests.
+
+### FIT views and sections
+
+`activity_original` returns one view per call: `summary`, `sessions`, `laps`, `lengths`, `records`, `events`, `sets`, `devices`, `zones`, `activity`, `strengthExercises` or `swim`. With no `section`, `garmin_personal_data` returns the `summary` view plus a `views` list of all available names. The first segment of `section` selects the view and the rest of the path resolves inside it, so `section: "lengths"` returns only lengths and `section: "summary.counts"` returns the counts. An unknown first segment is an `invalid_section` error. `garmin_swim_details` always uses the `swim` view and its `section` resolves inside the swim object, as before. Only the requested view is post-processed, which reduces CPU time and memory; very large activities may still exceed the Workers Free plan's CPU limit.
+
+### Output format
+
+Arrays of five or more objects are returned in columnar form, `{"columns": [...], "rows": [[...]]}`, with the union of keys in first-seen order and missing values as `null` in rows; smaller arrays stay in object form. In object form, properties whose value is `null` or absent are dropped rather than returned as zero. Responses are capped at 24,000 characters after this compaction; over the cap the tools return `state: "response_too_large"` with the available `sections` (and `views` for FIT) and a `next` hint. Tool errors return `{"error": code, "hint": text}`, plus `parameter` (a catalog parameter name) for `invalid_parameter` and `missing_parameter`, or `allowed` (catalog parameter or dataset names) instead of echoing an unknown name.
 
 ## Privacy and validation gates
 
