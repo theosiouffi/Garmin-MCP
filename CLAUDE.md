@@ -54,19 +54,27 @@ review and run tests. Make changes under 10 lines in one file yourself.
 Start from a clean `git status`. Write each message to `.vibe-work/msg.md`.
 
 1. ASK (Vibe cannot edit):
-   `vibe --prompt-file .vibe-work/msg.md --trust --approval-policy ask --max-turns 30 --max-price 1 --time-limit 900 </dev/null`
+   `vibe --prompt-file .vibe-work/msg.md --trust --approval-policy ask --max-turns 60 --max-price 1 --time-limit 900 </dev/null`
    Send the goal, files, constraints and acceptance criteria. End with: "Do not
    edit. Reply with your plan, and numbered questions with your default answer."
 2. Answer from the code and our conversation. Ask me about scope, product
    behaviour, dependencies, data or security.
 3. WRITE (Vibe can edit, same session):
-   `vibe --prompt-file .vibe-work/msg.md --continue --trust --approval-policy accept-edits --max-turns 30 --max-price 1 --time-limit 900 </dev/null`
+   `vibe --prompt-file .vibe-work/msg.md --continue --trust --approval-policy accept-edits --max-turns 60 --max-price 1 --time-limit 900 </dev/null`
    Send the answers. End with: "List deviations from the plan, anything you are
    unsure of, and open questions."
 4. Review `git diff` and new files, and run the tests. Send specific failures
    back with step 3. Maximum 3 rounds, then report to me.
 
 Run both in the background. Never use `--yolo`. Do not commit until I approve.
+
+**Parallel by default.** When work splits into parts that touch different files,
+run one Vibe per part, each in its own git worktree
+(`git worktree add ../Garmin-MCP-<part> -b <branch>`), so every folder keeps its
+own `--continue` session. Copy the needed `.vibe-work/` files there (it is
+gitignored) and run `npm ci --ignore-scripts`. A Claude subagent may run a part's
+whole loop (steps 1–4) in its worktree under these same rules. It reports to you,
+and you review and merge. Parts that edit the same file stay in sequence.
 
 ## Docs
 
