@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
 import {createWorker} from "./worker.mjs";
-import {pickNumbers, chunkRange, runBudget, bucketize} from "./derived.mjs";
+import {pickNumbers, chunkRange, runBudget, bucketize, TYPE_KEY} from "./derived.mjs";
 
 const env = {GARMIN_API_KEY: "synthetic.key", MCP_ACCESS_TOKEN: "T".repeat(43)};
 
@@ -33,6 +33,23 @@ test("pickNumbers ignores inherited and prototype paths", () => {
   } finally {
     delete Object.prototype.polluted;
   }
+});
+
+test("pickNumbers datePrefix keeps only the date part", () => {
+  const spec = {day: {path: "a.stamp", datePrefix: true}};
+  assert.deepEqual(pickNumbers({a: {stamp: "2026-12-01 07:00:00"}}, spec), {day: "2026-12-01"});
+  assert.deepEqual(pickNumbers({a: {stamp: "2026-12-01T07:00:00.0"}}, spec), {day: "2026-12-01"});
+  assert.deepEqual(pickNumbers({a: {stamp: "2026-12-01"}}, spec), {day: "2026-12-01"});
+  assert.deepEqual(pickNumbers({a: {stamp: "2026-12-01x"}}, spec), {});
+  assert.deepEqual(pickNumbers({a: {stamp: "Monday"}}, spec), {});
+  assert.deepEqual(pickNumbers({a: {stamp: 12}}, spec), {});
+});
+
+test("pickNumbers slug rejects anything outside the pattern", () => {
+  const spec = {type: {path: "a.type", slug: TYPE_KEY}};
+  assert.deepEqual(pickNumbers({a: {type: "running"}}, spec), {type: "running"});
+  for (const bad of ["Morning Run", "running<script>", "a".repeat(41), "RUNNING"])
+    assert.deepEqual(pickNumbers({a: {type: bad}}, spec), {}, "kept: " + bad);
 });
 
 test("chunkRange splits inclusively", () => {
@@ -143,6 +160,10 @@ const gets = (traffic, prefix) => traffic.filter((r) => r.method === "GET" && ne
 const posts = (traffic) => traffic.filter((r) => r.method === "POST");
 // output() turns arrays of 5+ objects into {columns, rows}; map them back.
 const rowsOf = (b) => (Array.isArray(b) ? b : b.rows.map((r) => Object.fromEntries(b.columns.map((c, i) => [c, r[i]]))));
+// output() turns missing keys into null inside columnar rows; absent covers both shapes.
+const absent = (v) => v === null || v === undefined;
+const SEARCH_PATH = "/activitylist-service/activities/search/activities";
+const DETAIL_PATH = "/activity-service/activity/";
 
 // ---------- Task 2: garmin_trends recovery ----------
 
@@ -315,6 +336,273 @@ test("trends recovery empty family is no_data, not zero", async () => {
   }
 });
 
+// ---------- Round 2 Task 2: garmin_trends training_load ----------
+
+const edOf = (date) => Math.round(Date.parse(date + "T00:00:00Z") / 86400000);
+
+test("training load rolling values on a known fixture", async () => {
+  const PATTERN = [40, 60, 80, 100, 120, 140, 160];
+  const pat = (date) => PATTERN[((edOf(date) % 7) + 7) % 7];
+  const handler = (url) => {
+    const q = url.searchParams;
+    const acts = [];
+    for (let d = Date.parse(q.get("startDate") + "T00:00:00Z"); d <= Date.parse(q.get("endDate") + "T00:00:00Z"); d += 86400000) {
+      const date = new Date(d).toISOString().slice(0, 10);
+      if (date === "2026-12-07") continue; // a known day with no activity
+      acts.push({activityId: 1000 + edOf(date), startTimeLocal: date + " 07:00:00",
+        activityType: {typeKey: "running"}, activityTrainingLoad: pat(date),
+        duration: 3600, distance: 10000, hrTimeInZone_2: 600, aerobicTrainingEffect: 3.5, anaerobicTrainingEffect: 2.5});
+    }
+    return acts;
+  };
+  const {w, traffic} = fixture(router([[SEARCH_PATH, handler]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-12-01", endDate: "2026-12-07"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.view, "training_load");
+  assert.equal(r.payload.derived, "Computed by this server from Garmin per-activity training load; not Garmin Training Status.");
+  assert.equal(r.payload.state, "complete");
+  assert.deepEqual(r.payload.unavailable, {});
+  assert.equal(gets(traffic, SEARCH_PATH).length, 2);
+  assert.equal(posts(traffic).length, 1);
+  const days = rowsOf(r.payload.days);
+  assert.equal(days.length, 7);
+  const d1 = days.find((d) => d.date === "2026-12-01");
+  assert.equal(d1.load, pat("2026-12-01"));
+  assert.equal(d1.activities, 1);
+  assert.equal(d1.acute7, 100);
+  assert.equal(d1.chronic28, 100);
+  assert.equal(d1.ratio, 1);
+  assert.equal(d1.monotony7, 2.5);
+  assert.equal(d1.strain7, 1750);
+  const d6 = days.find((d) => d.date === "2026-12-06");
+  assert.equal(d6.load, pat("2026-12-06"));
+  assert.equal(d6.acute7, 100);
+  assert.equal(d6.chronic28, 100);
+  assert.equal(d6.ratio, 1);
+  assert.equal(d6.monotony7, 2.5);
+  assert.equal(d6.strain7, 1750);
+  const d7 = days.find((d) => d.date === "2026-12-07");
+  assert.equal(d7.load, 0);
+  assert.equal(d7.activities, 0);
+  assert.ok(absent(d7.withoutLoad));
+  const weeks = rowsOf(r.payload.weeks);
+  assert.equal(weeks.length, 2);
+  const weekLoad = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06"]
+    .reduce((a, d) => a + pat(d), 0);
+  assert.deepEqual(weeks[0], {start: "2026-12-01", end: "2026-12-06", activities: 6, durationSeconds: 21600,
+    distanceM: 60000, load: weekLoad, z1Seconds: 0, z2Seconds: 3600, z3Seconds: 0, z4Seconds: 0, z5Seconds: 0,
+    aerobicTeMean: 3.5, anaerobicTeMean: 2.5});
+  assert.deepEqual(weeks[1], {start: "2026-12-07", end: "2026-12-07", activities: 0, durationSeconds: 0,
+    distanceM: 0, load: 0, z1Seconds: 0, z2Seconds: 0, z3Seconds: 0, z4Seconds: 0, z5Seconds: 0});
+  assert.deepEqual(rowsOf(r.payload.sports), [{weekStart: "2026-12-01", type: "running", activities: 6,
+    durationSeconds: 21600, distanceM: 60000, load: weekLoad}]);
+});
+
+test("training load sends excludeChildren and limit 99", async () => {
+  const {w, traffic} = fixture(router([[SEARCH_PATH, []]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-10-01", endDate: "2026-11-11"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const reqs = gets(traffic, SEARCH_PATH);
+  assert.equal(reqs.length, 3);
+  assert.equal(posts(traffic).length, 1);
+  const ranges = reqs.map((g) => {
+    const q = new URL(g.url).searchParams;
+    assert.equal(q.get("limit"), "99");
+    assert.equal(q.get("start"), "0");
+    assert.equal(q.get("excludeChildren"), "true");
+    return q.get("startDate") + ".." + q.get("endDate");
+  });
+  assert.deepEqual(ranges.sort(), ["2026-09-04..2026-10-01", "2026-10-02..2026-10-29", "2026-10-30..2026-11-11"]);
+  assert.equal(r.payload.state, "complete");
+  const days = rowsOf(r.payload.days);
+  assert.equal(days.length, 42);
+  assert.equal(days[0].date, "2026-10-01");
+  assert.equal(days[0].load, 0);
+  assert.equal(days[0].activities, 0);
+  assert.equal(days[0].acute7, 0);
+  assert.equal(days[0].chronic28, 0);
+  assert.ok(absent(days[0].ratio));
+  assert.ok(absent(days[0].monotony7));
+  assert.ok(absent(days[0].strain7));
+});
+
+test("training load failed chunk makes days unknown, not zero", async () => {
+  const handler = (url) => {
+    const s = url.searchParams.get("startDate");
+    if (s === "2026-10-02") return new Response("boom", {status: 500});
+    if (s === "2026-09-04") return [{activityId: 1, startTimeLocal: "2026-10-01 08:00:00",
+      activityType: {typeKey: "running"}, activityTrainingLoad: 100, duration: 3600, distance: 10000}];
+    return [{activityId: 2, startTimeLocal: "2026-11-11 08:00:00",
+      activityType: {typeKey: "running"}, activityTrainingLoad: 200, duration: 3600, distance: 10000}];
+  };
+  const {w, traffic} = fixture(router([[SEARCH_PATH, handler]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-10-01", endDate: "2026-11-11"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.state, "partial");
+  assert.deepEqual(r.payload.unavailable, {activities: "garmin_http_500"});
+  assert.equal(gets(traffic, SEARCH_PATH).length, 3);
+  const days = rowsOf(r.payload.days);
+  const byDate = (d) => days.find((x) => x.date === d);
+  const d1 = byDate("2026-10-01");
+  assert.equal(d1.load, 100);
+  assert.equal(d1.activities, 1);
+  assert.equal(d1.acute7, 14.3);
+  assert.equal(d1.chronic28, 3.6);
+  assert.equal(d1.ratio, 4);
+  assert.equal(d1.monotony7, 0.41);
+  assert.equal(d1.strain7, 40.8);
+  const dMid = byDate("2026-10-15");
+  for (const k of ["load", "activities", "withoutLoad", "acute7", "chronic28", "ratio", "monotony7", "strain7"])
+    assert.ok(absent(dMid[k]), "unexpected " + k + " on unknown day");
+  const dGap = byDate("2026-11-04");
+  assert.equal(dGap.load, 0);
+  assert.equal(dGap.activities, 0);
+  assert.ok(absent(dGap.acute7));
+  assert.ok(absent(dGap.chronic28));
+  assert.ok(absent(dGap.ratio));
+  const dLast = byDate("2026-11-11");
+  assert.equal(dLast.load, 200);
+  assert.equal(dLast.acute7, 28.6);
+  assert.equal(dLast.monotony7, 0.41);
+  assert.equal(dLast.strain7, 81.6);
+  assert.ok(absent(dLast.chronic28));
+  assert.ok(absent(dLast.ratio));
+  const weeks = rowsOf(r.payload.weeks);
+  const wFailed = weeks.find((x) => x.start === "2026-10-05");
+  assert.equal(wFailed.end, "2026-10-11");
+  for (const k of ["activities", "durationSeconds", "distanceM", "load", "z1Seconds", "aerobicTeMean"])
+    assert.ok(absent(wFailed[k]), "unexpected " + k + " on all-unknown week");
+  const wFirst = weeks.find((x) => x.start === "2026-10-01");
+  assert.equal(wFirst.activities, 1);
+  assert.equal(wFirst.load, 100);
+});
+
+test("training load pages until 99 rule and budget", async () => {
+  const pageHandler = (url) => {
+    const start = Number(url.searchParams.get("start"));
+    const n = {0: 99, 99: 99, 198: 10}[start] ?? 0;
+    const acts = [];
+    for (let i = 0; i < n; i++) acts.push({activityId: 5000 + start + i, startTimeLocal: "2026-12-01 07:00:00",
+      activityType: {typeKey: "running"}, activityTrainingLoad: 10, duration: 60, distance: 1000});
+    return acts;
+  };
+  const {w, traffic} = fixture(router([[SEARCH_PATH, pageHandler]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-12-01", endDate: "2026-12-01"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const reqs = gets(traffic, SEARCH_PATH);
+  assert.equal(reqs.length, 3);
+  assert.deepEqual(reqs.map((g) => new URL(g.url).searchParams.get("start")), ["0", "99", "198"]);
+  const days = rowsOf(r.payload.days);
+  assert.equal(days.length, 1);
+  assert.equal(days[0].activities, 208);
+  assert.equal(days[0].load, 2080);
+  assert.equal(r.payload.state, "complete");
+
+  const budgetHandler = (url) => {
+    const q = url.searchParams;
+    const s = q.get("startDate");
+    if (s === "2026-09-04") {
+      const start = Number(q.get("start"));
+      const acts = [];
+      for (let i = 0; i < 99; i++) acts.push({activityId: 9000 + start + i, startTimeLocal: "2026-09-15 07:00:00",
+        activityType: {typeKey: "running"}, activityTrainingLoad: 10, duration: 60, distance: 1000});
+      return acts;
+    }
+    const date = s === "2026-10-02" ? "2026-10-15" : "2026-11-05";
+    return [{activityId: s === "2026-10-02" ? 7001 : 7002, startTimeLocal: date + " 07:00:00",
+      activityType: {typeKey: "running"}, activityTrainingLoad: 50, duration: 60, distance: 1000}];
+  };
+  const {w: w2, traffic: t2} = fixture(router([[SEARCH_PATH, budgetHandler]]));
+  const r2 = await call(w2, "garmin_trends", {view: "training_load", startDate: "2026-10-01", endDate: "2026-11-11"});
+  assert.equal(r2.error, false, JSON.stringify(r2.payload));
+  assert.equal(gets(t2, SEARCH_PATH).length, 15);
+  assert.deepEqual(r2.payload.unavailable, {activities: "page_limit"});
+  assert.equal(r2.payload.state, "partial");
+  const days2 = rowsOf(r2.payload.days);
+  const d0 = days2.find((d) => d.date === "2026-10-01");
+  assert.ok(absent(d0.load) && absent(d0.activities));
+  assert.equal(days2.find((d) => d.date === "2026-10-15").load, 50);
+  assert.equal(days2.find((d) => d.date === "2026-11-05").load, 50);
+});
+
+test("training load counts activities without load", async () => {
+  const acts = [
+    {activityId: 11, startTimeLocal: "2026-12-01 07:00:00", activityType: {typeKey: "running"},
+      activityTrainingLoad: 50, duration: 3600, distance: 10000, hrTimeInZone_2: 600, aerobicTrainingEffect: 3.5},
+    {activityId: 12, startTimeLocal: "2026-12-01 09:00:00", activityType: {typeKey: "running"},
+      duration: 1800, distance: 5000, hrTimeInZone_1: 300, aerobicTrainingEffect: 2.5}
+  ];
+  const {w} = fixture(router([[SEARCH_PATH, acts]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-12-01", endDate: "2026-12-01"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const days = rowsOf(r.payload.days);
+  assert.equal(days[0].load, 50);
+  assert.equal(days[0].activities, 2);
+  assert.equal(days[0].withoutLoad, 1);
+  const weeks = rowsOf(r.payload.weeks);
+  assert.equal(weeks.length, 1);
+  assert.deepEqual(weeks[0], {start: "2026-12-01", end: "2026-12-01", activities: 2, durationSeconds: 5400,
+    distanceM: 15000, load: 50, z1Seconds: 300, z2Seconds: 600, z3Seconds: 0, z4Seconds: 0, z5Seconds: 0,
+    aerobicTeMean: 3});
+  assert.deepEqual(rowsOf(r.payload.sports), [{weekStart: "2026-12-01", type: "running", activities: 2,
+    durationSeconds: 5400, distanceM: 15000, load: 50}]);
+});
+
+test("training load never leaks", async () => {
+  const acts = [{activityId: 987654321, activityName: "Morning Run", description: "secret-description",
+    ownerDisplayName: "Secret Owner", startLatitude: 12.345, startTimeLocal: "2026-12-01 07:00:00",
+    activityType: {typeKey: "running"}, activityTrainingLoad: 50, duration: 3600, distance: 10000}];
+  const {w} = fixture(router([[SEARCH_PATH, acts]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-12-01", endDate: "2026-12-01"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const text = JSON.stringify(r.payload);
+  for (const s of ["Morning Run", "secret-description", "Secret Owner", "12.345", "987654321",
+    "activityName", "description", "ownerDisplayName", "startLatitude", "activityId"])
+    assert.ok(!text.includes(s), "leaked: " + s);
+});
+
+test("training load date from startTimeLocal", async () => {
+  const handler = (url) => {
+    const q = url.searchParams;
+    const s = q.get("startDate"), e = q.get("endDate");
+    const acts = [];
+    if (s <= "2026-12-01" && e >= "2026-12-01") acts.push({activityId: 21, startTimeLocal: "2026-12-01 23:30:00",
+      startTimeGMT: "2026-12-02 04:30:00", activityType: {typeKey: "running"}, activityTrainingLoad: 75,
+      duration: 3600, distance: 10000});
+    if (s <= "2026-12-02" && e >= "2026-12-02") acts.push({activityId: 22, startTimeLocal: "2026-12-02T06:00:00.0",
+      startTimeGMT: "2026-12-02 11:00:00", activityType: {typeKey: "running"}, activityTrainingLoad: 85,
+      duration: 3600, distance: 10000});
+    return acts;
+  };
+  const {w} = fixture(router([[SEARCH_PATH, handler]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-12-01", endDate: "2026-12-02"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const days = rowsOf(r.payload.days);
+  assert.equal(days.length, 2);
+  assert.equal(days[0].date, "2026-12-01");
+  assert.equal(days[0].load, 75);
+  assert.equal(days[0].activities, 1);
+  assert.equal(days[1].date, "2026-12-02");
+  assert.equal(days[1].load, 85);
+  assert.equal(days[1].activities, 1);
+});
+
+test("training load argument errors", async () => {
+  const {w, traffic} = fixture(router([]));
+  const cases = [
+    [{view: "training_load", startDate: "2026-01-01", endDate: "2026-05-01"}, "invalid_dates"],
+    [{view: "training_load", startDate: "2026-12-01", endDate: "2026-12-07", families: ["daily"]}, "invalid_arguments"],
+    [{view: "training_load", startDate: "2026-12-01", endDate: "2026-12-07", activityType: "Running!"}, "invalid_arguments"],
+    [{view: "recovery", startDate: "2026-12-01", endDate: "2026-12-07", activityType: "running"}, "invalid_arguments"]
+  ];
+  for (const [args, code] of cases) {
+    const r = await call(w, "garmin_trends", args);
+    assert.equal(r.error, true, JSON.stringify(args));
+    assert.equal(r.payload.error, code, JSON.stringify(args));
+  }
+  assert.equal(traffic.length, 0);
+});
+
 // ---------- Task 3: garmin_day ----------
 
 const snapshotBodies = () => [
@@ -402,6 +690,8 @@ test("day intraday heart rate buckets in local time", async () => {
   const r = await call(w, "garmin_day", {date: "2026-12-02", view: "intraday", series: "heart_rate"});
   assert.equal(r.error, false, JSON.stringify(r.payload));
   assert.equal(r.payload.timeZone, "local");
+  assert.equal(r.payload.state, "complete");
+  assert.equal(r.payload.note, "Times use the day's starting UTC offset.");
   assert.equal(r.payload.series, "heart_rate");
   assert.equal(r.payload.bucketMinutes, 15);
   assert.deepEqual(r.payload.buckets, [
@@ -433,6 +723,9 @@ test("day intraday body battery uses descriptors", async () => {
   const {w, traffic} = fixture(router([["/wellness-service/wellness/bodyBattery/reports/daily", body]]));
   const r = await call(w, "garmin_day", {date: "2026-12-02", view: "intraday", series: "body_battery"});
   assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.timeZone, "local");
+  assert.equal(r.payload.state, "complete");
+  assert.equal(r.payload.note, "Times use the day's starting UTC offset.");
   assert.deepEqual(r.payload.buckets, [
     {time: "08:00", n: 1, mean: 80, min: 80, max: 80},
     {time: "08:15", n: 1, mean: 90, min: 90, max: 90}
@@ -459,6 +752,8 @@ test("day intraday without descriptors or offset falls back", async () => {
   const r = await call(w, "garmin_day", {date: "2026-12-02", view: "intraday", series: "heart_rate"});
   assert.equal(r.error, false, JSON.stringify(r.payload));
   assert.equal(r.payload.timeZone, "GMT");
+  assert.equal(r.payload.state, "complete");
+  assert.ok(!("note" in r.payload));
   assert.deepEqual(r.payload.buckets, [
     {time: "10:00", n: 1, mean: 70, min: 70, max: 70},
     {time: "10:30", n: 1, mean: 80, min: 80, max: 80}
@@ -476,6 +771,8 @@ test("day intraday accepts object-form timestamps", async () => {
   const r = await call(w, "garmin_day", {date: "2026-12-02", view: "intraday", series: "heart_rate"});
   assert.equal(r.error, false, JSON.stringify(r.payload));
   assert.equal(r.payload.timeZone, "local");
+  assert.equal(r.payload.state, "complete");
+  assert.equal(r.payload.note, "Times use the day's starting UTC offset.");
   assert.deepEqual(r.payload.buckets, [{time: "00:30", n: 1, mean: 75, min: 75, max: 75}]);
 });
 
@@ -494,6 +791,101 @@ test("day rejects bad arguments without network", async () => {
     assert.equal(r.payload.error, code, JSON.stringify(args));
   }
   assert.equal(traffic.length, 0);
+});
+
+// ---------- Round 2 Task 3: garmin_activity_analysis ----------
+
+test("activity summary picks only listed metrics", async () => {
+  const body = {
+    activityId: 123, activityName: "Secret Run", description: "private-description", locationName: "Secret Place",
+    startLatitude: 45.5, userProfileId: 987654321, parentName: "Parent Secret",
+    activityTypeDTO: {typeId: 1, typeKey: "running"},
+    summaryDTO: {
+      startTimeLocal: "2026-12-01 07:00:00", trainingEffectLabel: "AEROBIC_BASE",
+      aerobicTrainingEffectMessage: "IMPROVING_AEROBIC_BASE_8",
+      duration: 3600, movingDuration: 3500, distance: 10000, averageHR: 150, maxHR: 180,
+      activityTrainingLoad: 120, calories: 500, steps: 8000, beginPotentialStamina: 60, endPotentialStamina: 45,
+      startLatitude: 45.5
+    }
+  };
+  const {w, traffic} = fixture(router([[DETAIL_PATH, body]]));
+  const r = await call(w, "garmin_activity_analysis", {activityId: 123});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.view, "summary");
+  assert.equal(r.payload.activityId, 123);
+  assert.equal(r.payload.type, "running");
+  assert.equal(r.payload.date, "2026-12-01");
+  assert.equal(r.payload.trainingEffectLabel, "AEROBIC_BASE");
+  assert.equal(r.payload.duration, 3600);
+  assert.equal(r.payload.movingDuration, 3500);
+  assert.equal(r.payload.distance, 10000);
+  assert.equal(r.payload.averageHR, 150);
+  assert.equal(r.payload.maxHR, 180);
+  assert.equal(r.payload.activityTrainingLoad, 120);
+  assert.equal(r.payload.calories, 500);
+  assert.equal(r.payload.steps, 8000);
+  assert.equal(r.payload.beginPotentialStamina, 60);
+  assert.equal(r.payload.endPotentialStamina, 45);
+  const reqs = traffic.filter((x) => x.method === "GET");
+  assert.equal(reqs.length, 1);
+  assert.equal(posts(traffic).length, 1);
+  assert.ok(new URL(reqs[0].url).pathname.endsWith("/activity-service/activity/123"));
+  const text = JSON.stringify(r.payload);
+  for (const s of ["Secret Run", "private-description", "Secret Place", "45.5", "987654321", "Parent Secret",
+    "IMPROVING_AEROBIC_BASE_8", "activityName", "description", "locationName", "startLatitude", "userProfileId",
+    "parentName", "aerobicTrainingEffectMessage"])
+    assert.ok(!text.includes(s), "leaked: " + s);
+});
+
+test("activity splits per type", async () => {
+  const body = {
+    activityId: 123,
+    splitSummaries: [
+      {splitType: "INTERVAL_ACTIVE", noOfSplits: 4, duration: 1200, movingDuration: 1150, distance: 4000,
+        elevationGain: 50, averageSpeed: 3.5, maxSpeed: 5, avgGradeAdjustedSpeed: 3.6, averageHR: 165, maxHR: 180,
+        averageRunCadence: 85, averageBikeCadence: 80, averagePower: 250, normalizedPower: 260, calories: 300},
+      {splitType: "INTERVAL_REST", noOfSplits: 4, duration: 600, distance: 1000, averageHR: 120, calories: 100},
+      {splitType: "Bad Type", duration: 999, distance: 999}
+    ]
+  };
+  const {w} = fixture(router([[DETAIL_PATH, body]]));
+  const r = await call(w, "garmin_activity_analysis", {activityId: 123, view: "splits"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.view, "splits");
+  assert.equal(r.payload.activityId, 123);
+  assert.deepEqual(r.payload.splits, [
+    {splitType: "INTERVAL_ACTIVE", noOfSplits: 4, duration: 1200, movingDuration: 1150, distance: 4000,
+      elevationGain: 50, averageSpeed: 3.5, maxSpeed: 5, avgGradeAdjustedSpeed: 3.6, averageHR: 165, maxHR: 180,
+      averageRunCadence: 85, averageBikeCadence: 80, averagePower: 250, normalizedPower: 260, calories: 300},
+    {splitType: "INTERVAL_REST", noOfSplits: 4, duration: 600, distance: 1000, averageHR: 120, calories: 100}
+  ]);
+  const text = JSON.stringify(r.payload);
+  assert.ok(!text.includes("Bad Type"));
+  assert.ok(!text.includes("999"));
+});
+
+test("activity analysis argument errors", async () => {
+  const {w, traffic} = fixture(router([]));
+  const cases = [
+    [{activityId: 0}, "invalid_arguments"],
+    [{activityId: "12"}, "invalid_arguments"],
+    [{activityId: 1, view: "fit"}, "invalid_view"],
+    [{activityId: 1, bogus: 1}, "invalid_arguments"]
+  ];
+  for (const [args, code] of cases) {
+    const r = await call(w, "garmin_activity_analysis", args);
+    assert.equal(r.error, true, JSON.stringify(args));
+    assert.equal(r.payload.error, code, JSON.stringify(args));
+  }
+  assert.equal(traffic.length, 0);
+});
+
+test("activity analysis 404 is a tool error", async () => {
+  const {w} = fixture(router([[DETAIL_PATH, () => new Response("nope", {status: 404})]]));
+  const r = await call(w, "garmin_activity_analysis", {activityId: 123});
+  assert.equal(r.error, true);
+  assert.equal(r.payload.error, "garmin_http_404");
+  assert.ok(typeof r.payload.hint === "string" && r.payload.hint.length > 0);
 });
 
 // ---------- Task 4: wiring ----------

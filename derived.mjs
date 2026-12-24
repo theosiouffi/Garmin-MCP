@@ -3,12 +3,16 @@ import {buildRequest} from "./personal.mjs";
 const SOURCE = "Garmin Connect Personal API";
 const DAY_MS = 86400000;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_PREFIX = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?)?$/;
+export const TYPE_KEY = /^[a-z0-9_]{1,40}$/;
+export const UPPER_KEY = /^[A-Z0-9_]{1,40}$/;
 const HRV_STATUS = new Set(["balanced", "unbalanced", "low", "poor"]);
-const SAFE_CODE = /^(?:garmin_http_\d{3}|(?:token|data)_[a-z_]+|unrecognized_response|no_data|range_too_long)$/;
+const SAFE_CODE = /^(?:garmin_http_\d{3}|(?:token|data)_[a-z_]+|unrecognized_response|no_data|range_too_long|page_limit)$/;
 
 const epochDay = (s) => Date.parse(s + "T00:00:00Z") / DAY_MS;
 const dateStr = (d) => new Date(d * DAY_MS).toISOString().slice(0, 10);
 const round1 = (x) => Math.round(x * 10) / 10;
+const round2 = (x) => Math.round(x * 100) / 100;
 const classify = (e) => {
   const m = String(e?.message ?? "");
   return SAFE_CODE.test(m) ? m : "garmin_response_unavailable";
@@ -33,8 +37,10 @@ export function pickNumbers(source, spec) {
     if (typeof entry === "string") {
       if (typeof value === "number" && Number.isFinite(value)) out[name] = value;
       else if (typeof value === "string" && ISO_DATE.test(value)) out[name] = value;
-    } else if (typeof value === "string" && entry.enum.has(value.toLowerCase())) {
-      out[name] = value.toLowerCase();
+    } else if (typeof value === "string") {
+      if (entry.enum && entry.enum.has(value.toLowerCase())) out[name] = value.toLowerCase();
+      else if (entry.datePrefix && DATE_PREFIX.test(value)) out[name] = value.slice(0, 10);
+      else if (entry.slug instanceof RegExp && entry.slug.test(value)) out[name] = value;
     }
   }
   return out;
@@ -156,12 +162,14 @@ const FAMILIES = {
 
 async function trendsRead(args, access, send, key) {
   if (!args || typeof args !== "object" || Array.isArray(args) ||
-      Object.keys(args).some((k) => !["view", "startDate", "endDate", "bucket", "families"].includes(k))) {
+      Object.keys(args).some((k) => !["view", "startDate", "endDate", "bucket", "families", "activityType"].includes(k))) {
     throw new Error("invalid_arguments");
   }
   const t0 = parseDate(args.startDate), t1 = parseDate(args.endDate);
   if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 < t0 || (t1 - t0) / DAY_MS > 365) throw new Error("invalid_dates");
-  if (args.view !== "recovery") throw new Error("invalid_view");
+  if (args.view !== "recovery" && args.view !== "training_load") throw new Error("invalid_view");
+  if (args.view === "training_load") return trainingLoadRead(args, t0, t1, access, send, key);
+  if (args.activityType !== undefined) throw new Error("invalid_arguments");
   const bucket = args.bucket === undefined ? "week" : args.bucket;
   if (!["day", "week", "month"].includes(bucket)) throw new Error("invalid_bucket");
   const startDate = args.startDate, endDate = args.endDate;
@@ -230,6 +238,210 @@ async function trendsRead(args, access, send, key) {
   };
   return {body, meta: {sections: ["buckets", "period", "unavailable"], next: "Use families, a shorter range, or bucket month."},
     isError: allRows.length === 0 && anyFailure};
+}
+
+const LOAD_SPEC = {
+  date: {path: "startTimeLocal", datePrefix: true},
+  type: {path: "activityType.typeKey", slug: TYPE_KEY},
+  id: "activityId",
+  load: "activityTrainingLoad",
+  durationSeconds: "duration",
+  distanceM: "distance",
+  z1: "hrTimeInZone_1", z2: "hrTimeInZone_2", z3: "hrTimeInZone_3", z4: "hrTimeInZone_4", z5: "hrTimeInZone_5",
+  aerobicTe: "aerobicTrainingEffect",
+  anaerobicTe: "anaerobicTrainingEffect"
+};
+
+async function trainingLoadRead(args, t0, t1, access, send, key) {
+  const startDate = args.startDate, endDate = args.endDate;
+  if ((t1 - t0) / DAY_MS + 1 > 120) throw new Error("invalid_dates");
+  if (args.families !== undefined) throw new Error("invalid_arguments");
+  let activityType;
+  if (args.activityType !== undefined) {
+    if (typeof args.activityType !== "string" || !TYPE_KEY.test(args.activityType)) throw new Error("invalid_arguments");
+    activityType = args.activityType;
+  }
+  const fetchStart = dateStr(t0 / DAY_MS - 27);
+  const chunks = chunkRange(fetchStart, endDate, 28);
+  const paramsFor = (chunk, start) => {
+    const p = {startDate: chunk.start, endDate: chunk.end, start, limit: 99, excludeChildren: true};
+    if (activityType) p.activityType = activityType;
+    return p;
+  };
+  const auth = "Bearer " + await access(key);
+  let gets = 0;
+  const first = chunks.map((c) => buildRequest("activity_search", paramsFor(c, 0)));
+  const results = await runBudget(first.map((r) => async () => {
+    gets++;
+    return {raw: await send(r.path, auth, r.query)};
+  }));
+  const st = chunks.map((c) => ({chunk: c, failed: null, pages: []}));
+  results.forEach((res, i) => {
+    if (!res.ok) { st[i].failed = classify(res.error); return; }
+    const raw = res.value.raw;
+    if (!raw || !raw.trim()) { st[i].pages = [[]]; return; }
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { st[i].failed = "data_format"; return; }
+    st[i].pages = [Array.isArray(parsed) ? parsed : []];
+  });
+  // Further pages, sequentially, while the 15-GET budget lasts.
+  for (const s of st) {
+    if (s.failed) continue;
+    let start = 99;
+    while (s.pages[s.pages.length - 1].length === 99 && gets < 15) {
+      const {path, query} = buildRequest("activity_search", paramsFor(s.chunk, start));
+      let raw;
+      try { gets++; raw = await send(path, auth, query); }
+      catch (e) { s.failed = classify(e); break; }
+      if (!raw || !raw.trim()) { s.pages.push([]); break; }
+      let parsed;
+      try { parsed = JSON.parse(raw); } catch { s.failed = "data_format"; break; }
+      const rows = Array.isArray(parsed) ? parsed : [];
+      s.pages.push(rows);
+      start += 99;
+      if (rows.length < 99) break;
+    }
+    if (!s.failed && s.pages[s.pages.length - 1].length === 99 && gets >= 15) s.failed = "page_limit";
+  }
+  const unavailable = {};
+  let anyFailure = false;
+  for (const s of st) if (s.failed) { anyFailure = true; if (!unavailable.activities) unavailable.activities = s.failed; }
+  const known = new Map();
+  for (let d = t0 / DAY_MS - 27; d <= t1 / DAY_MS; d++) known.set(dateStr(d), true);
+  for (const s of st) {
+    if (!s.failed) continue;
+    for (let d = epochDay(s.chunk.start); d <= epochDay(s.chunk.end); d++) known.set(dateStr(d), false);
+  }
+  const byDay = new Map();
+  const seen = new Set();
+  let totalRows = 0;
+  for (const s of st) {
+    if (s.failed) continue;
+    for (const page of s.pages) for (const row of page) {
+      const picked = pickNumbers(row, LOAD_SPEC);
+      if (typeof picked.date !== "string" || picked.date < fetchStart || picked.date > endDate) continue;
+      if (typeof picked.id === "number") {
+        if (seen.has(picked.id)) continue;
+        seen.add(picked.id);
+      }
+      totalRows++;
+      let day = byDay.get(picked.date);
+      if (!day) {
+        day = {load: 0, activities: 0, withoutLoad: 0, durationSeconds: 0, distanceM: 0,
+          z: [0, 0, 0, 0, 0], aerobicTe: [], anaerobicTe: [], types: new Map()};
+        byDay.set(picked.date, day);
+      }
+      day.activities++;
+      if (typeof picked.load === "number") day.load += picked.load; else day.withoutLoad++;
+      if (typeof picked.durationSeconds === "number") day.durationSeconds += picked.durationSeconds;
+      if (typeof picked.distanceM === "number") day.distanceM += picked.distanceM;
+      for (let z = 1; z <= 5; z++) if (typeof picked["z" + z] === "number") day.z[z - 1] += picked["z" + z];
+      if (typeof picked.aerobicTe === "number") day.aerobicTe.push(picked.aerobicTe);
+      if (typeof picked.anaerobicTe === "number") day.anaerobicTe.push(picked.anaerobicTe);
+      if (typeof picked.type === "string") {
+        let t = day.types.get(picked.type);
+        if (!t) { t = {activities: 0, durationSeconds: 0, distanceM: 0, load: 0}; day.types.set(picked.type, t); }
+        t.activities++;
+        if (typeof picked.durationSeconds === "number") t.durationSeconds += picked.durationSeconds;
+        if (typeof picked.distanceM === "number") t.distanceM += picked.distanceM;
+        if (typeof picked.load === "number") t.load += picked.load;
+      }
+    }
+  }
+  const windowStats = (ed, back) => {
+    const vals = [];
+    for (let k = back; k >= 0; k--) {
+      const dk = dateStr(ed - k);
+      if (known.get(dk) !== true) return null;
+      vals.push(byDay.get(dk)?.load ?? 0);
+    }
+    const n = vals.length, sum = vals.reduce((a, v) => a + v, 0), mean = sum / n;
+    const sd = Math.sqrt(vals.reduce((a, v) => a + (v - mean) ** 2, 0) / n);
+    return {sum, mean, sd};
+  };
+  const days = [];
+  for (let d = t0; d <= t1; d += DAY_MS) {
+    const ed = d / DAY_MS, date = dateStr(ed);
+    const row = {date};
+    if (known.get(date) === true) {
+      const day = byDay.get(date);
+      row.load = round1(day ? day.load : 0);
+      row.activities = day ? day.activities : 0;
+      if (day && day.withoutLoad > 0) row.withoutLoad = day.withoutLoad;
+      const w7 = windowStats(ed, 6), w28 = windowStats(ed, 27);
+      if (w7) row.acute7 = round1(w7.mean);
+      if (w28) row.chronic28 = round1(w28.mean);
+      if (w7 && w28 && w28.mean > 0) row.ratio = round2(w7.mean / w28.mean);
+      if (w7 && w7.sd > 0) {
+        const m = w7.mean / w7.sd;
+        row.monotony7 = round2(m);
+        row.strain7 = round1(w7.sum * m);
+      }
+    }
+    days.push(row);
+  }
+  const weeks = [], weekByKey = new Map(), sports = [], sportByKey = new Map();
+  for (let d = t0; d <= t1; d += DAY_MS) {
+    const ed = d / DAY_MS, date = dateStr(ed);
+    const wk = ed - (((ed + 4) % 7 + 6) % 7);
+    let w = weekByKey.get(wk);
+    if (!w) {
+      w = {start: ed, end: ed, knownDays: 0, activities: 0, durationSeconds: 0, distanceM: 0, load: 0,
+        z: [0, 0, 0, 0, 0], aerobicTe: [], anaerobicTe: []};
+      weekByKey.set(wk, w); weeks.push(w);
+    }
+    w.end = ed;
+    if (known.get(date) !== true) continue;
+    w.knownDays++;
+    const day = byDay.get(date);
+    if (!day) continue;
+    w.activities += day.activities;
+    w.durationSeconds += day.durationSeconds;
+    w.distanceM += day.distanceM;
+    w.load += day.load;
+    for (let z = 0; z < 5; z++) w.z[z] += day.z[z];
+    w.aerobicTe.push(...day.aerobicTe);
+    w.anaerobicTe.push(...day.anaerobicTe);
+    for (const [type, t] of day.types) {
+      const key2 = wk + "|" + type;
+      let sp = sportByKey.get(key2);
+      if (!sp) {
+        sp = {weekStart: w.start, type, activities: 0, durationSeconds: 0, distanceM: 0, load: 0};
+        sportByKey.set(key2, sp); sports.push(sp);
+      }
+      sp.activities += t.activities;
+      sp.durationSeconds += t.durationSeconds;
+      sp.distanceM += t.distanceM;
+      sp.load += t.load;
+    }
+  }
+  const mean = (a) => round1(a.reduce((x, v) => x + v, 0) / a.length);
+  const weekRows = weeks.map((w) => {
+    const out = {start: dateStr(w.start), end: dateStr(w.end)};
+    if (w.knownDays > 0) {
+      out.activities = w.activities;
+      out.durationSeconds = round1(w.durationSeconds);
+      out.distanceM = round1(w.distanceM);
+      out.load = round1(w.load);
+      for (let z = 0; z < 5; z++) out["z" + (z + 1) + "Seconds"] = round1(w.z[z]);
+      if (w.aerobicTe.length) out.aerobicTeMean = mean(w.aerobicTe);
+      if (w.anaerobicTe.length) out.anaerobicTeMean = mean(w.anaerobicTe);
+    }
+    return out;
+  });
+  sports.sort((a, b) => a.weekStart - b.weekStart || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0));
+  const sportRows = sports.map((s) => ({weekStart: dateStr(s.weekStart), type: s.type, activities: s.activities,
+    durationSeconds: round1(s.durationSeconds), distanceM: round1(s.distanceM), load: round1(s.load)}));
+  const body = {
+    source: SOURCE, view: "training_load",
+    derived: "Computed by this server from Garmin per-activity training load; not Garmin Training Status.",
+    startDate, endDate,
+    state: Object.keys(unavailable).length ? "partial" : "complete",
+    unavailable, days, weeks: weekRows, sports: sportRows
+  };
+  if (activityType) body.activityType = activityType;
+  return {body, meta: {sections: ["days", "weeks", "sports", "unavailable"], next: "Use a shorter range or one activityType."},
+    isError: totalRows === 0 && anyFailure};
 }
 
 const DAY_DAILY_SPEC = {
@@ -383,10 +595,12 @@ async function intradayRead(date, series, bucketMinutes, access, send, key) {
       b.n++; b.sum += value; if (value < b.min) b.min = value; if (value > b.max) b.max = value;
     }
   }
+  if (body.timeZone === "local") body.note = "Times use the day's starting UTC offset.";
   if (!buckets.size) { body.state = "no_data"; return {body, meta: {sections: ["buckets"]}, isError: false}; }
   body.buckets = [...buckets].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([time, b]) => ({
     time, n: b.n, mean: round1(b.sum / b.n), min: b.min, max: b.max
   }));
+  body.state = "complete";
   return {body, meta: {sections: ["buckets"]}, isError: false};
 }
 
@@ -407,17 +621,77 @@ async function dayRead(args, access, send, key) {
   return snapshotRead(args.date, access, send, key);
 }
 
+const SUMMARY_NUMBERS = ("duration movingDuration elapsedDuration distance elevationGain elevationLoss averageSpeed " +
+  "averageMovingSpeed maxSpeed avgGradeAdjustedSpeed averageHR maxHR minHR averageRunCadence maxRunCadence " +
+  "averageBikeCadence maxBikeCadence averagePower maxPower normalizedPower maxPowerTwentyMinutes " +
+  "functionalThresholdPower totalWork trainingEffect anaerobicTrainingEffect activityTrainingLoad trainingStressScore " +
+  "intensityFactor calories averageTemperature avgRespirationRate groundContactTime strideLength verticalOscillation " +
+  "verticalRatio recoveryHeartRate differenceBodyBattery moderateIntensityMinutes vigorousIntensityMinutes steps " +
+  "beginPotentialStamina endPotentialStamina").split(" ");
+const SUMMARY_SPEC = {
+  type: {path: "activityTypeDTO.typeKey", slug: TYPE_KEY},
+  date: {path: "summaryDTO.startTimeLocal", datePrefix: true},
+  trainingEffectLabel: {path: "summaryDTO.trainingEffectLabel", slug: UPPER_KEY},
+  ...Object.fromEntries(SUMMARY_NUMBERS.map((n) => [n, "summaryDTO." + n]))
+};
+const SPLIT_NUMBERS = ("noOfSplits duration movingDuration distance elevationGain elevationLoss averageSpeed maxSpeed " +
+  "avgGradeAdjustedSpeed averageHR maxHR averageRunCadence averageBikeCadence averagePower normalizedPower calories").split(" ");
+const SPLIT_SPEC = {
+  splitType: {path: "splitType", slug: UPPER_KEY},
+  ...Object.fromEntries(SPLIT_NUMBERS.map((n) => [n, n]))
+};
+
+async function activityRead(args, access, send, key) {
+  if (!args || typeof args !== "object" || Array.isArray(args) ||
+      Object.keys(args).some((k) => !["activityId", "view"].includes(k))) {
+    throw new Error("invalid_arguments");
+  }
+  if (!Number.isSafeInteger(args.activityId) || args.activityId < 1) throw new Error("invalid_arguments");
+  const view = args.view === undefined ? "summary" : args.view;
+  if (view !== "summary" && view !== "splits") throw new Error("invalid_view");
+  const {path, query} = buildRequest("activity_detail", {activityId: args.activityId});
+  const auth = "Bearer " + await access(key);
+  const raw = await send(path, auth, query);
+  const body = {source: SOURCE, view, activityId: args.activityId};
+  let parsed;
+  if (raw && raw.trim()) {
+    try { parsed = JSON.parse(raw); } catch { throw new Error("data_format"); }
+  }
+  if (view === "summary") {
+    const picked = pickNumbers(parsed ?? {}, SUMMARY_SPEC);
+    if (!Object.keys(picked).length) {
+      body.state = "no_data";
+      return {body, meta: {sections: []}, isError: false};
+    }
+    Object.assign(body, picked);
+    return {body, meta: {sections: Object.keys(picked)}, isError: false};
+  }
+  const rows = Array.isArray(parsed?.splitSummaries) ? parsed.splitSummaries : [];
+  const splits = [];
+  for (const row of rows) {
+    const picked = pickNumbers(row, SPLIT_SPEC);
+    if (typeof picked.splitType === "string") splits.push(picked);
+  }
+  if (!splits.length) {
+    body.state = "no_data";
+    return {body, meta: {sections: ["splits"]}, isError: false};
+  }
+  body.splits = splits;
+  return {body, meta: {sections: ["splits"]}, isError: false};
+}
+
 const annotations = {readOnlyHint: true, destructiveHint: false, openWorldHint: true};
 export const derivedTools = [
   {
     name: "garmin_trends",
-    description: "Recovery trends over up to 366 days, bucketed by day, week or month: resting HR, HRV, sleep, stress, Body Battery, respiration, SpO2, intensity minutes and steps. Computed by this server from Garmin daily data. Use garmin_recovery for raw records of up to 28 days.",
+    description: "Recovery trends over up to 366 days, bucketed by day, week or month: resting HR, HRV, sleep, stress, Body Battery, respiration, SpO2, intensity minutes and steps. Computed by this server from Garmin daily data. Use garmin_recovery for raw records of up to 28 days. training_load: daily load from per-activity training load with 7- and 28-day rolling means, ratio, monotony and strain, plus weekly volume, zones and sports. Computed by this server; not Garmin Training Status.",
     inputSchema: {type: "object", properties: {
-      view: {type: "string", enum: ["recovery"]},
+      view: {type: "string", enum: ["recovery", "training_load"]},
       startDate: {type: "string", format: "date"},
       endDate: {type: "string", format: "date"},
       bucket: {type: "string", enum: ["day", "week", "month"]},
-      families: {type: "array", items: {type: "string", enum: ["daily", "hrv", "sleep"]}}
+      families: {type: "array", items: {type: "string", enum: ["daily", "hrv", "sleep"]}},
+      activityType: {type: "string", pattern: "^[a-z0-9_]{1,40}$"}
     }, required: ["view", "startDate", "endDate"], additionalProperties: false},
     annotations
   },
@@ -431,11 +705,21 @@ export const derivedTools = [
       bucketMinutes: {type: "integer", enum: [5, 15, 60]}
     }, required: ["date"], additionalProperties: false},
     annotations
+  },
+  {
+    name: "garmin_activity_analysis",
+    description: "One activity from its Garmin activity ID (get it from activity search): summary metrics, or Garmin's per-split-type summaries (intervals active/rest, run/walk, climbs). No GPS.",
+    inputSchema: {type: "object", properties: {
+      activityId: {type: "integer", minimum: 1},
+      view: {type: "string", enum: ["summary", "splits"]}
+    }, required: ["activityId"], additionalProperties: false},
+    annotations
   }
 ];
 export function isDerivedTool(name) { return derivedTools.some((t) => t.name === name); }
 export async function derivedRead(name, args, access, send, key) {
   if (name === "garmin_trends") return trendsRead(args, access, send, key);
   if (name === "garmin_day") return dayRead(args, access, send, key);
+  if (name === "garmin_activity_analysis") return activityRead(args, access, send, key);
   throw new Error("invalid_arguments");
 }
