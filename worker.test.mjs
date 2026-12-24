@@ -37,7 +37,7 @@ test("MCP initialize negotiates current transport and lists only reads",async()=
   const v=await result(w,{id:1,method:"initialize",params:{protocolVersion:"2025-11-25"}});
   assert.equal(v.protocolVersion,"2025-11-25");
   const l=await result(w,{id:2,method:"tools/list"},{headers:{"mcp-protocol-version":"2025-11-25"}});
-  assert.deepEqual(l.tools.map(t=>t.name),["garmin_recovery","garmin_activities","garmin_capabilities","garmin_personal_data","garmin_swim_details"]);
+  assert.deepEqual(l.tools.map(t=>t.name),["garmin_recovery","garmin_activities","garmin_capabilities","garmin_personal_data","garmin_swim_details","garmin_trends","garmin_day"]);
   assert.ok(l.tools.every(t=>t.annotations.readOnlyHint && !t.annotations.destructiveHint));
   assert.equal(traffic.length,0);
 });

@@ -1,4 +1,5 @@
 import {newTools,isNewTool,extendedRead,buildRequest,projectDataset,FIT_LIMIT} from "./personal.mjs";
+import {derivedTools,isDerivedTool,derivedRead} from "./derived.mjs";
 const GARMIN = "https://personal.connectapi.garmin.com";
 const EXCHANGE = "/personalapitoken-service/personal-api/personal-api-key/token";
 const PROTOCOLS = ["2025-03-26","2025-06-18","2025-11-25","2026-07-28"];
@@ -27,7 +28,7 @@ const time = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?$/;
 const schema = {type:"object",properties:{startDate:{type:"string",format:"date"},endDate:{type:"string",format:"date"}},
   required:["startDate","endDate"],additionalProperties:false};
 const tools = Object.entries(HELP).map(([k,desc])=>({name:"garmin_"+k,description:desc,inputSchema:k==="recovery"?{...schema,properties:{...schema.properties,metric:{type:"string",enum:["sleep","hrv","daily"]}}}:schema,
-  annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:true}})).concat(newTools);
+  annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:true}})).concat(newTools).concat(derivedTools);
 const control = {"cache-control":"no-store","x-content-type-options":"nosniff","referrer-policy":"no-referrer"};
 const enc = new TextEncoder();
 const json = (body,status=200,headers={}) => new Response(JSON.stringify(body),{status,headers:{
@@ -52,10 +53,14 @@ const HINTS={
   section_is_not_array:"offset and limit need an array section.",
   unrecognized_response:"The response did not match the documented schema; nothing safe to return.",
   garmin_response_unavailable:"Upstream response unavailable; retry the request.",
-  token_format:"Garmin token exchange returned an unexpected token; check GARMIN_API_KEY."
+  token_format:"Garmin token exchange returned an unexpected token; check GARMIN_API_KEY.",
+  range_too_long:"Range too long for this family; see unavailable or pass families with a shorter range.",
+  invalid_view:"view must be one of the values listed in the tool schema.",
+  invalid_bucket:"bucket must be day, week or month; bucketMinutes must be 5, 15 or 60.",
+  invalid_series:"series must be heart_rate or body_battery and is required for the intraday view."
 };
 const hint=code=>HINTS[code]??(code?.startsWith("garmin_http_")?"Garmin returned an HTTP error; retry later.":code?.startsWith("fit_")?"FIT download or decode failed; try another activity.":/^(?:token|data)_/.test(code??"")?"Garmin request failed; retry.":HINTS.garmin_response_unavailable);
-const ERROR_CODE=/^(?:garmin_http_\d{3}|fit_[a-z_]+|invalid_[a-z_]+|missing_parameter|not_configured|unrecognized_response|section_(?:unavailable|is_not_array)|(?:token|data)_[a-z_]+)$/;
+const ERROR_CODE=/^(?:garmin_http_\d{3}|fit_[a-z_]+|invalid_[a-z_]+|missing_parameter|not_configured|unrecognized_response|range_too_long|section_(?:unavailable|is_not_array)|(?:token|data)_[a-z_]+)$/;
 function compact(v,depth=0){
   if(depth>8||!v||typeof v!=="object")return v;
   if(Array.isArray(v)){
@@ -235,6 +240,13 @@ export function createWorker(upstream=(req)=>fetch(req)){
           try{
             const {body,meta}=await extendedRead(params.name,params.arguments??{},access,send,readBinary,env.GARMIN_API_KEY);
             return rpc(id,output(body,meta));
+          }catch(e){return rpc(id,toolError(e));}
+        }
+        if(isDerivedTool(params.name)){
+          if(!formatSecret(env.GARMIN_API_KEY))return rpc(id,output({error:"not_configured",hint:HINTS.not_configured},{},true));
+          try{
+            const {body,meta,isError}=await derivedRead(params.name,params.arguments??{},access,send,env.GARMIN_API_KEY);
+            return rpc(id,output(body,meta,isError));
           }catch(e){return rpc(id,toolError(e));}
         }
         let s,e,metric;
