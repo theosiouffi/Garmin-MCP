@@ -1,6 +1,7 @@
 import {catalog,shapes} from './personal-catalog.mjs';
 
 export const FIT_LIMIT=4*1024*1024;
+export const FIT_FREE_LIMIT=40*1024;
 export const fitViews=['summary','sessions','laps','lengths','records','events','sets','devices','zones','activity','strengthExercises','swim'];
 
 const day=86400000;

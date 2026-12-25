@@ -7,7 +7,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test worker.test.mjs personal.test.mjs derived.test.mjs",
+    "test": "node --test worker.test.mjs personal.test.mjs derived.test.mjs fit-analysis.test.mjs",
     "smoke": "node scripts/smoke.mjs",
     "test:oauth": "node --import ./scripts/test-workers-shim.mjs --test oauth.test.mjs"
   },

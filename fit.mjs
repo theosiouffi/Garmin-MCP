@@ -8,21 +8,36 @@ const positive=(x)=>metric(x)>0?x:null;
 const sum=(values)=>values.reduce((a,b)=>a+b,0);
 const pace=(seconds,metres)=>metres>0&&seconds>0?Math.round(seconds*10000/metres)/100:null;
 function isFit(b){return b.length>=14&&b[8]===46&&b[9]===70&&b[10]===73&&b[11]===84;}
-function unwrap(bytes){
-  if(!(bytes instanceof Uint8Array)||bytes.length>FIT_LIMIT)throw Error('fit_size_limit');
+function unwrap(bytes,maxFit=FIT_LIMIT,sizeError=null){
+  if(!(bytes instanceof Uint8Array)||bytes.length>maxFit)throw Error(sizeError??'fit_size_limit');
   if(isFit(bytes))return bytes;
   if(bytes[0]!==80||bytes[1]!==75||bytes[2]!==3||bytes[3]!==4)throw Error('fit_format');
   let chosen=0,files;
+  const over=()=>Error(sizeError??'fit_archive_limits');
   try {
     files=unzipSync(bytes,{filter:({name,originalSize,size})=>{
       if(!/\.fit$/i.test(name)||name.startsWith('__MACOSX/'))return false;
-      if(++chosen>1||originalSize>FIT_LIMIT||size>FIT_LIMIT||originalSize<14)throw Error('fit_archive_limits');
+      if(originalSize>maxFit||size>maxFit)throw over();
+      if(++chosen>1||originalSize<14)throw Error('fit_archive_limits');
       return true;
     }});
-  } catch(e){throw Error(e.message==='fit_archive_limits'?e.message:'fit_archive_invalid');}
+  } catch(e){
+    if(e.message==='fit_archive_limits'||(sizeError!==null&&e.message===sizeError))throw e;
+    throw Error('fit_archive_invalid');
+  }
   const out=Object.values(files)[0];
-  if(!out||out.length>FIT_LIMIT||!isFit(out))throw Error('fit_missing_in_archive');
+  if(!out||!isFit(out))throw Error('fit_missing_in_archive');
+  if(out.length>maxFit)throw Error(sizeError??'fit_missing_in_archive');
   return out;
+}
+export function fitMessages(bytes,maxFitBytes){
+  if(!(bytes instanceof Uint8Array)||bytes.length>maxFitBytes)throw Error('fit_too_large');
+  const file=unwrap(bytes,maxFitBytes,'fit_too_large');
+  const decoder=new Decoder(Stream.fromArrayBuffer(file.buffer.slice(file.byteOffset,file.byteOffset+file.byteLength)));
+  if(!decoder.isFIT()||!decoder.checkIntegrity())throw Error('fit_integrity');
+  const {messages:m,errors}=decoder.read({decodeMemoGlobs:false,mergeHeartRates:true,includeUnknownData:false});
+  if(errors.length)throw Error('fit_decode_failed');
+  return {sessions:m.sessionMesgs??[],laps:m.lapMesgs??[],records:m.recordMesgs??[],sets:m.setMesgs??[],timeInZone:m.timeInZoneMesgs??[],events:m.eventMesgs??[]};
 }
 
 const safeEnum=/^[A-Za-z0-9_.-]{1,60}$/;
