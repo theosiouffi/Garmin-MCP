@@ -7,7 +7,7 @@
 - **Women's health (2):** cycle summary and detailed cycle day, only by direct request. No background collection.
 - **Profile (1):** profile settings with direct identifiers omitted.
 
-Five tools share one catalog path: `garmin_capabilities` lists the catalog and accepted parameters (pass `dataset` for one endpoint's full parameter list, otherwise a compact index of dataset, max range and required parameters); `garmin_personal_data` selects one read-only dataset; `garmin_swim_details` reads a pool swim by Garmin activity identifier. The original `garmin_recovery` and `garmin_activities` are built on the same catalog projection, so their returned field names follow the catalog schemas. The API key exchange is internal and never exposed as a tool. No unofficial endpoints are used.
+The catalog tools share one request and projection path: `garmin_capabilities` lists the catalog and accepted parameters (pass `dataset` for one endpoint's full parameter list, otherwise a compact index of dataset, max range and required parameters); `garmin_personal_data` selects one read-only dataset; `garmin_swim_details` reads a pool swim by Garmin activity identifier. The original `garmin_recovery` and `garmin_activities` are built on the same catalog projection, so their returned field names follow the catalog schemas. The API key exchange is internal and never exposed as a tool. No unofficial endpoints are used. The three derived tools (`garmin_trends`, `garmin_day`, `garmin_activity_analysis`) read through a separate narrow path, described under [Derived tools](#derived-tools).
 
 Example arguments:
 
@@ -24,6 +24,16 @@ Use a returned activity identifier, not the example ID, on your own deployment. 
 ### FIT views and sections
 
 `activity_original` returns one view per call: `summary`, `sessions`, `laps`, `lengths`, `records`, `events`, `sets`, `devices`, `zones`, `activity`, `strengthExercises` or `swim`. With no `section`, `garmin_personal_data` returns the `summary` view plus a `views` list of all available names. The first segment of `section` selects the view and the rest of the path resolves inside it, so `section: "lengths"` returns only lengths and `section: "summary.counts"` returns the counts. An unknown first segment is an `invalid_section` error. `garmin_swim_details` always uses the `swim` view and its `section` resolves inside the swim object, as before. Only the requested view is post-processed, which reduces CPU time and memory; very large activities may still exceed the Workers Free plan's CPU limit.
+
+### Derived tools
+
+Three tools combine and reduce catalog data rather than projecting Garmin documents: `garmin_trends` (views `recovery`, `training_load`, `bests`), `garmin_day` (`snapshot`, `intraday`) and `garmin_activity_analysis` (`summary`, `splits`, `fit`, `strength`). `recovery` buckets resting HR, HRV, sleep, stress, Body Battery, respiration, SpO2, intensity minutes and steps by day, week or month; `training_load` gives daily load with 7- and 28-day rolling means, ratio, monotony and strain, plus weekly volume, zones and sports; `bests` ranks the top 5 whole activities by distance, duration, elevation gain, average speed, load and max average power; `snapshot` and `intraday` cover one date; `summary` and `splits` read one activity's detail; `fit` computes per-km/mile splits, HR zone time, best efforts and HR drift from the original FIT file; `strength` lists per-set category, reps and weight. They read only listed numbers, strict dates and fixed enums through a narrow picker, never whole Garmin replies.
+
+- **Call budget:** at most 15 upstream GETs per call, at most 4 in flight, checked before any network call; longer ranges are refused with `range_too_long`.
+- **Range limits:** recovery up to 366 days (daily family), 182 days (HRV) and 186 days (sleep); `training_load` up to 120 days shown; `bests` up to 366 days.
+- **FIT limit:** `fit` and `strength` analyse the original file only up to 40 KB of unzipped FIT, roughly 20-25 minutes of a GPS run recorded every second (less with more sensors). Larger files return `fit_too_large`; use `summary` or `splits` instead.
+- **CPU:** `bests` over a full year for someone who trains daily, and `training_load` at 120 days, are close to the Free plan's 10 ms CPU limit; a shorter range or one `activityType` is safer.
+- All derived values are computed by this server, not Garmin scores. Missing data is absent, not zero.
 
 ### Output format
 

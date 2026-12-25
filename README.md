@@ -1,4 +1,4 @@
-# Garmin Connect MCP 0.4.0
+# Garmin Connect MCP 0.5.0
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-1473B9?style=for-the-badge)
 ![MCP: Server](https://img.shields.io/badge/MCP-Server-7157D9?style=for-the-badge)
@@ -79,7 +79,7 @@ Store the values privately. Do not put them in `wrangler.toml`, GitHub, screensh
 
 ## 3. Verify that it works
 
-**Optional terminal check (macOS/Linux only):** run `npm run smoke -- https://your-worker.your-subdomain.workers.dev/mcp` with your own URL. The first check should report that anonymous access was denied. Enter the **MCP access token** at the hidden prompt to verify that all five tools are discoverable; this does not read health data. The terminal checker uses Bash. On Windows, skip it and do the chat check below; Bash or WSL is not required for setup or use. Opening the endpoint in a browser is not a connection test.
+**Optional terminal check (macOS/Linux only):** run `npm run smoke -- https://your-worker.your-subdomain.workers.dev/mcp` with your own URL. The first check should report that anonymous access was denied. Enter the **MCP access token** at the hidden prompt to verify that all eight tools are discoverable; this does not read health data. The terminal checker uses Bash. On Windows, skip it and do the chat check below; Bash or WSL is not required for setup or use. Opening the endpoint in a browser is not a connection test.
 
 Then open a fresh chat with the connected plugin and ask: **“@Garmin, list the available datasets, then read my sleep for [a date you know is synced].”** The catalog check should list 28 documented reads. A successful sleep lookup verifies the separate connection to Garmin. Missing values can be normal; do not treat them as zero.
 
@@ -94,6 +94,9 @@ Optional source tests use synthetic data and work with Node.js on either platfor
 | `garmin_capabilities` | Catalog of all 28 documented read-only Personal API endpoints. Without arguments it returns a compact index (dataset, max range, required parameters); pass `dataset` for one endpoint's full parameter list. |
 | `garmin_personal_data` | One selected dataset at a time: activities, sleep, HRV, heart rate, Body Battery, stress, VO₂max, SpO₂, nutrition, hydration, weight and more. Required parameters are listed in the tool description. Date and paging limits vary. FIT downloads (`activity_original`) return one of 12 views: `summary`, `sessions`, `laps`, `lengths`, `records`, `events`, `sets`, `devices`, `zones`, `activity`, `strengthExercises`, `swim`. |
 | `garmin_swim_details` | Pool lengths, active pace, recorded rests and timer events in separate views. |
+| `garmin_trends` | Long-range trends computed by this server, not Garmin scores: recovery buckets (resting HR, HRV, sleep, stress, Body Battery and more) over up to 366 days, daily training load with 7- and 28-day rolling means, and top-5 whole-activity bests. |
+| `garmin_day` | One date: a recovery snapshot (sleep, HRV, resting HR, stress, Body Battery, steps, intensity minutes), or intraday heart rate / Body Battery averaged into 5-, 15- or 60-minute buckets. |
+| `garmin_activity_analysis` | One activity by its Garmin ID: summary metrics, Garmin's per-split-type summaries, or analysis of the original FIT file (per-km/mile splits, HR zone time, best efforts, HR drift; per-set strength data) for files up to 40 KB. No GPS. |
 
 The two original tools still cover **1–28 days** per call, with at most **20 activities** through `garmin_activities`. Use `garmin_personal_data` with `activity_search` to page through larger results. See [the full API catalog and swim examples](docs/PERSONAL-API.md).
 

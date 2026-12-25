@@ -1,4 +1,4 @@
-import {buildRequest} from "./personal.mjs";
+import {buildRequest, FIT_FREE_LIMIT} from "./personal.mjs";
 
 const SOURCE = "Garmin Connect Personal API";
 const DAY_MS = 86400000;
@@ -743,14 +743,20 @@ const SPLIT_SPEC = {
   ...Object.fromEntries(SPLIT_NUMBERS.map((n) => [n, n]))
 };
 
-async function activityRead(args, access, send, key) {
+async function activityRead(args, access, send, key, readBinary) {
   if (!args || typeof args !== "object" || Array.isArray(args) ||
-      Object.keys(args).some((k) => !["activityId", "view"].includes(k))) {
+      Object.keys(args).some((k) => !["activityId", "view", "unit"].includes(k))) {
     throw new Error("invalid_arguments");
   }
   if (!Number.isSafeInteger(args.activityId) || args.activityId < 1) throw new Error("invalid_arguments");
   const view = args.view === undefined ? "summary" : args.view;
-  if (view !== "summary" && view !== "splits") throw new Error("invalid_view");
+  if (!["summary", "splits", "fit", "strength"].includes(view)) throw new Error("invalid_view");
+  if (args.unit !== undefined && (view !== "fit" || (args.unit !== "km" && args.unit !== "mi"))) {
+    throw new Error("invalid_arguments");
+  }
+  if (view === "fit" || view === "strength") {
+    return fitRead(args.activityId, view, args.unit ?? "km", access, send, key, readBinary);
+  }
   const {path, query} = buildRequest("activity_detail", {activityId: args.activityId});
   const auth = "Bearer " + await access(key);
   const raw = await send(path, auth, query);
@@ -780,6 +786,33 @@ async function activityRead(args, access, send, key) {
   }
   body.splits = splits;
   return {body, meta: {sections: ["splits"]}, isError: false};
+}
+
+// FIT views: download the original file, decode under the Free-plan cap and analyse.
+// fit.mjs and fit-analysis.mjs load lazily, so the other views pay no decode cost.
+async function fitRead(activityId, view, unit, access, send, key, readBinary) {
+  const {path} = buildRequest("activity_original", {activityId});
+  const auth = "Bearer " + await access(key);
+  const bytes = await readBinary(path, auth);
+  const {fitMessages} = await import("./fit.mjs");
+  const analysis = await import("./fit-analysis.mjs");
+  const msgs = fitMessages(bytes, FIT_FREE_LIMIT);
+  if (view === "strength") {
+    const body = {source: SOURCE, view: "strength", activityId, ...analysis.strengthSets(msgs)};
+    return {body, meta: {sections: ["sets", "byCategory"]}, isError: false};
+  }
+  let zoneFloors = null, zonesError = null;
+  if (analysis.needsZoneFloors(msgs)) {
+    // The zones GET is auxiliary: if it fails, return the analysis without zones.
+    try {
+      const zonesReq = buildRequest("heart_rate_zones", {});
+      const raw = await send(zonesReq.path, auth, zonesReq.query);
+      zoneFloors = raw && raw.trim() ? analysis.zoneFloorsFor(JSON.parse(raw), msgs.sessions[0]?.sport) : null;
+    } catch (e) { zonesError = e instanceof SyntaxError ? "data_format" : classify(e); }
+  }
+  const body = {source: SOURCE, view: "fit", activityId, unit, ...analysis.analyzeRun(msgs, {unit, zoneFloors})};
+  if (zonesError) body.unavailable = {zones: zonesError};
+  return {body, meta: {sections: ["session", "splits", "zones", "bests", "drift"]}, isError: false};
 }
 
 const annotations = {readOnlyHint: true, destructiveHint: false, openWorldHint: true};
@@ -812,18 +845,19 @@ export const derivedTools = [
   },
   {
     name: "garmin_activity_analysis",
-    description: "One activity from its Garmin activity ID (get it from activity search): summary metrics, or Garmin's per-split-type summaries (intervals active/rest, run/walk, climbs). No GPS.",
+    description: "One activity from its Garmin activity ID (get it from activity search): summary metrics, or Garmin's per-split-type summaries (intervals active/rest, run/walk, climbs). No GPS. fit: per-km/mile splits, HR zone time, best efforts and HR drift from the original FIT file (Free plan: files up to 40 KB, roughly 20-25 min). strength: per-set exercise category, reps and weight.",
     inputSchema: {type: "object", properties: {
       activityId: {type: "integer", minimum: 1},
-      view: {type: "string", enum: ["summary", "splits"]}
+      view: {type: "string", enum: ["summary", "splits", "fit", "strength"]},
+      unit: {type: "string", enum: ["km", "mi"]}
     }, required: ["activityId"], additionalProperties: false},
     annotations
   }
 ];
 export function isDerivedTool(name) { return derivedTools.some((t) => t.name === name); }
-export async function derivedRead(name, args, access, send, key) {
+export async function derivedRead(name, args, access, send, key, readBinary) {
   if (name === "garmin_trends") return trendsRead(args, access, send, key);
   if (name === "garmin_day") return dayRead(args, access, send, key);
-  if (name === "garmin_activity_analysis") return activityRead(args, access, send, key);
+  if (name === "garmin_activity_analysis") return activityRead(args, access, send, key, readBinary);
   throw new Error("invalid_arguments");
 }

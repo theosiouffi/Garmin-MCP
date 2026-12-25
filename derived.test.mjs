@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
+import {Encoder, Profile} from "@garmin/fitsdk";
+import {zipSync} from "fflate";
 import {createWorker} from "./worker.mjs";
 import {pickNumbers, chunkRange, runBudget, bucketize, TYPE_KEY} from "./derived.mjs";
 
@@ -1017,7 +1019,9 @@ test("activity analysis argument errors", async () => {
   const cases = [
     [{activityId: 0}, "invalid_arguments"],
     [{activityId: "12"}, "invalid_arguments"],
-    [{activityId: 1, view: "fit"}, "invalid_view"],
+    [{activityId: 1, view: "bogus"}, "invalid_view"],
+    [{activityId: 1, view: "summary", unit: "km"}, "invalid_arguments"],
+    [{activityId: 1, view: "fit", unit: "yd"}, "invalid_arguments"],
     [{activityId: 1, bogus: 1}, "invalid_arguments"]
   ];
   for (const [args, code] of cases) {
@@ -1048,4 +1052,116 @@ test("derived tools need GARMIN_API_KEY", async () => {
   assert.equal(d.error, true);
   assert.equal(d.payload.error, "not_configured");
   assert.equal(traffic.length, 0);
+});
+
+// ---------- Round 3b: FIT views wiring ----------
+
+const M = Profile.MesgNum;
+const T0 = new Date("2026-01-03T08:00:00Z");
+const at = (s) => new Date(+T0 + s * 1000);
+const ORIGINAL_PATH = "/download-service/files/activity/";
+const ZONES_PATH = "/biometric-service/heartRateZones/v2";
+
+// Every FIT meant to decode must stay within the Free-plan cap.
+function buildFit(fn) {
+  const enc = new Encoder();
+  enc.onMesg(M.FILE_ID, {type: "activity", manufacturer: "development", product: 1, timeCreated: T0});
+  fn(enc);
+  return enc.close();
+}
+const zippedFit = (fn) => zipSync({"activity.fit": buildFit(fn)});
+
+test("fit view zones GET failure keeps the analysis", async () => {
+  const fit = zippedFit((enc) => {
+    enc.onMesg(M.SESSION, {sport: "running", startTime: T0, totalTimerTime: 60, totalDistance: 240});
+    for (let k = 0; k <= 12; k++) enc.onMesg(M.RECORD, {timestamp: at(5 * k), distance: 20 * k, heartRate: 150});
+  });
+  const {w} = fixture(router([
+    [ORIGINAL_PATH, () => new Response(fit)],
+    [ZONES_PATH, () => new Response("upstream detail", {status: 500})]
+  ]));
+  const r = await call(w, "garmin_activity_analysis", {activityId: 42, view: "fit"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.zones, undefined);
+  assert.deepEqual(r.payload.unavailable, {zones: "garmin_http_500"});
+  assert.equal(r.payload.splits.length, 1);
+  assert.ok(!JSON.stringify(r.payload).includes("upstream detail"));
+});
+
+test("fit view through the tool", async () => {
+  // 240 m in 60 s with HR but no session timeInZone: exactly one zones GET is made.
+  const fit = zippedFit((enc) => {
+    enc.onMesg(M.SESSION, {sport: "running", startTime: T0, totalTimerTime: 60, totalDistance: 240});
+    for (let k = 0; k <= 12; k++) enc.onMesg(M.RECORD, {timestamp: at(5 * k), distance: 20 * k, heartRate: 150});
+  });
+  const zonesReply = [{sport: "RUNNING", zone1Floor: 100, zone2Floor: 120, zone3Floor: 140, zone4Floor: 160, zone5Floor: 180}];
+  const {w, traffic} = fixture(router([
+    [ORIGINAL_PATH, () => new Response(fit)],
+    [ZONES_PATH, zonesReply]
+  ]));
+  const r = await call(w, "garmin_activity_analysis", {activityId: 42, view: "fit"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.view, "fit");
+  assert.equal(r.payload.activityId, 42);
+  assert.equal(r.payload.unit, "km");
+  assert.equal(r.payload.state, "complete");
+  assert.equal(gets(traffic, ORIGINAL_PATH).length, 1);
+  assert.equal(gets(traffic, ZONES_PATH).length, 1);
+  assert.equal(posts(traffic).length, 1);
+  assert.equal(r.payload.session.sport, "running");
+  assert.deepEqual(r.payload.splits, [{index: 1, distanceM: 240, seconds: 60, paceSecPerUnit: 250, avgHr: 150}]);
+  assert.deepEqual(r.payload.zones, {source: "computed", z1: 0, z2: 0, z3: 60, z4: 0, z5: 0,
+    boundaries: [100, 120, 140, 160, 180]});
+
+  // No heart rate: needsZoneFloors is false, so no zones GET is made; unit mi is honoured.
+  const noHr = zippedFit((enc) => {
+    enc.onMesg(M.SESSION, {sport: "running", startTime: T0, totalTimerTime: 60, totalDistance: 240});
+    for (let k = 0; k <= 12; k++) enc.onMesg(M.RECORD, {timestamp: at(5 * k), distance: 20 * k});
+  });
+  const {w: w2, traffic: t2} = fixture(router([[ORIGINAL_PATH, () => new Response(noHr)]]));
+  const r2 = await call(w2, "garmin_activity_analysis", {activityId: 43, view: "fit", unit: "mi"});
+  assert.equal(r2.error, false, JSON.stringify(r2.payload));
+  assert.equal(r2.payload.unit, "mi");
+  assert.equal(gets(t2, ORIGINAL_PATH).length, 1);
+  assert.equal(gets(t2, ZONES_PATH).length, 0);
+  assert.equal(r2.payload.zones, undefined);
+  assert.equal(r2.payload.splits.length, 1);
+  assert.equal(r2.payload.splits[0].distanceM, 240);
+  assert.equal(r2.payload.splits[0].seconds, 60);
+});
+
+test("fit view too large", async () => {
+  // 50 KB of zeros: neither a valid FIT nor a zip, so fit_too_large proves the size
+  // cap fires before any decoding.
+  const big = new Uint8Array(50 * 1024);
+  const {w, traffic} = fixture(router([[ORIGINAL_PATH, () => new Response(big)]]));
+  const r = await call(w, "garmin_activity_analysis", {activityId: 44, view: "fit"});
+  assert.equal(r.error, true);
+  assert.equal(r.payload.error, "fit_too_large");
+  assert.ok(r.payload.hint.includes("summary") && r.payload.hint.includes("splits"), r.payload.hint);
+  assert.equal(gets(traffic, ORIGINAL_PATH).length, 1);
+});
+
+test("strength view through the tool", async () => {
+  const fit = zippedFit((enc) => {
+    enc.onMesg(M.SET, {timestamp: T0, startTime: T0, messageIndex: 10, setType: "active",
+      category: ["benchPress"], repetitions: 10, weight: 60, duration: 30});
+    enc.onMesg(M.SET, {timestamp: at(60), startTime: at(60), messageIndex: 11, setType: "active",
+      category: ["benchPress"], repetitions: 8, weight: 60, duration: 30});
+    enc.onMesg(M.SET, {timestamp: at(120), startTime: at(120), setType: "rest", duration: 60});
+  });
+  const {w, traffic} = fixture(router([[ORIGINAL_PATH, () => new Response(fit)]]));
+  const r = await call(w, "garmin_activity_analysis", {activityId: 45, view: "strength"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.view, "strength");
+  assert.equal(r.payload.activityId, 45);
+  assert.equal(r.payload.state, "complete");
+  assert.equal(gets(traffic, ORIGINAL_PATH).length, 1);
+  assert.equal(gets(traffic, ZONES_PATH).length, 0);
+  assert.deepEqual(r.payload.sets, [
+    {index: 10, setType: "active", category: "benchPress", reps: 10, weightKg: 60, durationSeconds: 30, start: T0.toISOString()},
+    {index: 11, setType: "active", category: "benchPress", reps: 8, weightKg: 60, durationSeconds: 30, start: at(60).toISOString()},
+    {index: 2, setType: "rest", durationSeconds: 60, start: at(120).toISOString()}
+  ]);
+  assert.deepEqual(r.payload.byCategory, [{category: "benchPress", sets: 2, reps: 18, volumeKg: 1080, maxWeightKg: 60}]);
 });

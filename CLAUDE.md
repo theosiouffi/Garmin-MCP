@@ -10,7 +10,7 @@ A single-user, read-only MCP server for Garmin Connect (Personal API), deployed 
 
 ```sh
 npm ci                      # CI uses: npm ci --ignore-scripts
-npm test                    # node --test worker.test.mjs personal.test.mjs
+npm test                    # node --test worker.test.mjs personal.test.mjs derived.test.mjs fit-analysis.test.mjs
 npm run test:oauth          # oauth.test.mjs; needs the cloudflare:workers shim loaded via --import
 node --test --test-name-pattern="<name>" worker.test.mjs   # single test
 npm run smoke -- https://<worker>/mcp                      # live check against a deployment (Bash, prompts for token)
@@ -29,7 +29,8 @@ Two entrypoints share one core:
 
 Tools are split across two layers:
 
-- All five tools share one request and privacy path. `personal-catalog.mjs` is the catalog of the 28 Personal API endpoints (path, params, `limitDays`, response schema), checked against Garmin's public Swagger. Don't edit it by hand. `buildRequest` validates arguments against it. `project()` in `personal.mjs` is **the only privacy filter**: it keeps only schema-declared fields that pass the `privateField` blocklist, and `additionalProperties` maps with identifier-shaped keys (at most 200 entries).
+- The catalog tools share one request and privacy path. `personal-catalog.mjs` is the catalog of the 28 Personal API endpoints (path, params, `limitDays`, response schema), checked against Garmin's public Swagger. Don't edit it by hand. `buildRequest` validates arguments against it. `project()` in `personal.mjs` is **the only privacy filter for Garmin documents**: it keeps only schema-declared fields that pass the `privateField` blocklist, and `additionalProperties` maps with identifier-shaped keys (at most 200 entries).
+- The derived tools (`garmin_trends`, `garmin_day`, `garmin_activity_analysis`) live in `derived.mjs` and never pass Garmin documents through: `pickNumbers` is **the only path for derived numbers** (finite numbers, strict ISO dates, fixed enums or slugs from constant paths). A call-budget runner caps every call at 15 upstream GETs, 4 in flight. The `fit` and `strength` views load `fit.mjs` (`fitMessages`, capped at `FIT_FREE_LIMIT` from `personal.mjs`) and `fit-analysis.mjs` (`needsZoneFloors`, `zoneFloorsFor`, `analyzeRun`, `strengthSets`) lazily via `await import`; `worker.mjs` passes `readBinary` as `derivedRead`'s sixth argument.
 - `garmin_recovery` and `garmin_activities` (in `worker.mjs`) map to the `sleep_range`, `hrv_range`, `daily_summaries`/`heart_rate` and `activity_search` datasets. After `project()`, they apply `trim()` (the `fields`, `containers` and `enumValues` sets) to keep the output compact. `trim()` exists for size, not privacy. A non-empty Garmin body that projects to nothing is reported as `unavailable[kind] = "unrecognized_response"`. Recovery sources run in parallel, and `access()` shares one in-flight token exchange between them.
 - `garmin_capabilities`, `garmin_personal_data` and `garmin_swim_details` are dispatched through `extendedRead` in `personal.mjs`, which returns `{body, meta}`. `fit.mjs` is loaded lazily (`await import`) and decodes `activity_original` into **one** view per call (`fitViews`). The first `section` segment picks the view. `FIT_LIMIT` lives in `personal.mjs`.
 - Every tool result goes through `output()` in `worker.mjs`. It converts arrays of 5 or more objects into `{columns, rows}`, drops null properties, serialises once, and caps the result at 24,000 characters, returning `response_too_large` with sections and a hint when over. Errors go through `toolError()`, which returns `{error, hint, parameter?, allowed?}` from the fixed `HINTS` table.
@@ -45,7 +46,7 @@ Garmin auth is a two-step flow in `access()`. The `GARMIN_API_KEY` is exchanged 
 - **Workers Free plan:** 10 ms CPU per request. Keep CPU-heavy work, especially FIT decoding, limited to what the call asked for.
 - **Missing data is not zero.** Tools report absent fields as absent, and `unavailable` is a separate map in responses.
 - Secrets (`GARMIN_API_KEY`, `MCP_ACCESS_TOKEN`, `OAUTH_PAIRING_CODE`) live only in Cloudflare Worker secrets. Never put them in `wrangler*.toml`. Only variable names go in `.env.example`.
-- Tool counts and endpoint counts (5 tools, 28 reads) and the version `0.4.0` are repeated in the README, docs, `worker.mjs` (`serverInfo`) and `package.json`. Update them together.
+- Tool counts and endpoint counts (8 tools, 28 reads) and the version `0.5.0` are repeated in the README, docs, `worker.mjs` (`serverInfo`) and `package.json`. Update them together.
 
 ## Vibe implements - you think
 

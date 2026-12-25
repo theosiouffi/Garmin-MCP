@@ -38,7 +38,7 @@ const rpc = (id,result) => json({jsonrpc:"2.0",id,result});
 const err = (id,code,message) => json({jsonrpc:"2.0",id,error:{code,message}});
 const CAP=24000;
 const HINTS={
-  invalid_dates:"Use an inclusive range of 1–28 days in YYYY-MM-DD.",
+  invalid_dates:"Dates must be YYYY-MM-DD within the tool's allowed range; see the tool description.",
   invalid_metric:"metric must be one of sleep, hrv or daily.",
   not_configured:"Garmin has not been configured.",
   invalid_dataset:"Unknown dataset; call garmin_capabilities for the list.",
@@ -57,7 +57,8 @@ const HINTS={
   range_too_long:"Range too long for this family; see unavailable or pass families with a shorter range.",
   invalid_view:"view must be one of the values listed in the tool schema.",
   invalid_bucket:"bucket must be day, week or month; bucketMinutes must be 5, 15 or 60.",
-  invalid_series:"series must be heart_rate or body_battery and is required for the intraday view."
+  invalid_series:"series must be heart_rate or body_battery and is required for the intraday view.",
+  fit_too_large:"FIT file over the Free-plan analysis limit (40 KB); use view summary or splits."
 };
 const hint=code=>HINTS[code]??(code?.startsWith("garmin_http_")?"Garmin returned an HTTP error; retry later.":code?.startsWith("fit_")?"FIT download or decode failed; try another activity.":/^(?:token|data)_/.test(code??"")?"Garmin request failed; retry.":HINTS.garmin_response_unavailable);
 const ERROR_CODE=/^(?:garmin_http_\d{3}|fit_[a-z_]+|invalid_[a-z_]+|missing_parameter|not_configured|unrecognized_response|range_too_long|section_(?:unavailable|is_not_array)|(?:token|data)_[a-z_]+)$/;
@@ -229,7 +230,7 @@ export function createWorker(upstream=(req)=>fetch(req)){
     if(!Object.hasOwn(msg,"id")) return empty(202);
     const {id,method,params}=msg;
     switch(method){
-      case "initialize": return rpc(id,{protocolVersion:PROTOCOLS.includes(params?.protocolVersion)?params.protocolVersion:"2025-11-25",serverInfo:{name:"garmin-connect-mcp",version:"0.4.0"},capabilities:{tools:{}}});
+      case "initialize": return rpc(id,{protocolVersion:PROTOCOLS.includes(params?.protocolVersion)?params.protocolVersion:"2025-11-25",serverInfo:{name:"garmin-connect-mcp",version:"0.5.0"},capabilities:{tools:{}}});
       case "server/discover": return rpc(id,{supportedVersions:["2026-07-28"],capabilities:{tools:{}}});
       case "ping": return rpc(id,{});
       case "tools/list": return rpc(id,{tools});
@@ -245,7 +246,7 @@ export function createWorker(upstream=(req)=>fetch(req)){
         if(isDerivedTool(params.name)){
           if(!formatSecret(env.GARMIN_API_KEY))return rpc(id,output({error:"not_configured",hint:HINTS.not_configured},{},true));
           try{
-            const {body,meta,isError}=await derivedRead(params.name,params.arguments??{},access,send,env.GARMIN_API_KEY);
+            const {body,meta,isError}=await derivedRead(params.name,params.arguments??{},access,send,env.GARMIN_API_KEY,readBinary);
             return rpc(id,output(body,meta,isError));
           }catch(e){return rpc(id,toolError(e));}
         }
