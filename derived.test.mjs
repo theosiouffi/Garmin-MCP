@@ -393,7 +393,7 @@ test("training load rolling values on a known fixture", async () => {
     distanceM: 60000, load: weekLoad, z1Seconds: 0, z2Seconds: 3600, z3Seconds: 0, z4Seconds: 0, z5Seconds: 0,
     aerobicTeMean: 3.5, anaerobicTeMean: 2.5});
   assert.deepEqual(weeks[1], {start: "2026-12-07", end: "2026-12-07", activities: 0, durationSeconds: 0,
-    distanceM: 0, load: 0, z1Seconds: 0, z2Seconds: 0, z3Seconds: 0, z4Seconds: 0, z5Seconds: 0});
+    distanceM: 0, load: 0});
   assert.deepEqual(rowsOf(r.payload.sports), [{weekStart: "2026-12-01", type: "running", activities: 6,
     durationSeconds: 21600, distanceM: 60000, load: weekLoad}]);
 });
@@ -594,6 +594,154 @@ test("training load argument errors", async () => {
     [{view: "training_load", startDate: "2026-12-01", endDate: "2026-12-07", families: ["daily"]}, "invalid_arguments"],
     [{view: "training_load", startDate: "2026-12-01", endDate: "2026-12-07", activityType: "Running!"}, "invalid_arguments"],
     [{view: "recovery", startDate: "2026-12-01", endDate: "2026-12-07", activityType: "running"}, "invalid_arguments"]
+  ];
+  for (const [args, code] of cases) {
+    const r = await call(w, "garmin_trends", args);
+    assert.equal(r.error, true, JSON.stringify(args));
+    assert.equal(r.payload.error, code, JSON.stringify(args));
+  }
+  assert.equal(traffic.length, 0);
+});
+
+test("training load zone totals absent without zone data", async () => {
+  const handler = (acts) => (url) => {
+    const q = url.searchParams;
+    return q.get("startDate") <= "2026-12-01" && q.get("endDate") >= "2026-12-01" ? acts : [];
+  };
+  // A week whose activity carried zone data emits all five zones, real zeros included.
+  const withZones = [{activityId: 31, startTimeLocal: "2026-12-01 07:00:00", activityType: {typeKey: "running"},
+    activityTrainingLoad: 50, duration: 3600, distance: 10000, hrTimeInZone_3: 120}];
+  const {w} = fixture(router([[SEARCH_PATH, handler(withZones)]]));
+  const r = await call(w, "garmin_trends", {view: "training_load", startDate: "2026-12-01", endDate: "2026-12-06"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const weeks = rowsOf(r.payload.weeks);
+  assert.equal(weeks.length, 1);
+  assert.deepEqual(weeks[0], {start: "2026-12-01", end: "2026-12-06", activities: 1, durationSeconds: 3600,
+    distanceM: 10000, load: 50, z1Seconds: 0, z2Seconds: 0, z3Seconds: 120, z4Seconds: 0, z5Seconds: 0});
+  // A week whose activities carried no zone data emits no z*Seconds keys at all.
+  const noZones = [{activityId: 32, startTimeLocal: "2026-12-01 07:00:00", activityType: {typeKey: "running"},
+    activityTrainingLoad: 50, duration: 3600, distance: 10000}];
+  const {w: w2} = fixture(router([[SEARCH_PATH, handler(noZones)]]));
+  const r2 = await call(w2, "garmin_trends", {view: "training_load", startDate: "2026-12-01", endDate: "2026-12-06"});
+  assert.equal(r2.error, false, JSON.stringify(r2.payload));
+  const weeks2 = rowsOf(r2.payload.weeks);
+  assert.equal(weeks2.length, 1);
+  assert.equal(weeks2[0].activities, 1);
+  assert.equal(weeks2[0].load, 50);
+  for (const k of ["z1Seconds", "z2Seconds", "z3Seconds", "z4Seconds", "z5Seconds"])
+    assert.ok(!(k in weeks2[0]), "unexpected " + k);
+});
+
+// ---------- Round 3b Task 4: garmin_trends bests ----------
+
+const bestsActs = () => [
+  {activityId: 1, startTimeLocal: "2026-12-01 07:00:00", activityType: {typeKey: "running"},
+    distance: 10000, duration: 3000, elevationGain: 100, averageSpeed: 3.0, activityTrainingLoad: 50,
+    maxAvgPower_60: 300, maxAvgPower_300: 250, maxAvgPower_1200: 200, maxAvgPower_3600: 150},
+  {activityId: 2, startTimeLocal: "2026-12-02 07:00:00", activityType: {typeKey: "running"},
+    distance: 20000, duration: 6000, elevationGain: 200, averageSpeed: 3.5, activityTrainingLoad: 100,
+    maxAvgPower_60: 320, maxAvgPower_300: 260, maxAvgPower_1200: 210, maxAvgPower_3600: 160},
+  {activityId: 3, startTimeLocal: "2026-12-03 07:00:00", activityType: {typeKey: "running"},
+    distance: 30000, duration: 9000, elevationGain: 300, averageSpeed: 3.2, activityTrainingLoad: 150,
+    maxAvgPower_60: 310, maxAvgPower_300: 270, maxAvgPower_1200: 220, maxAvgPower_3600: 170},
+  {activityId: 4, startTimeLocal: "2026-12-04 07:00:00", activityType: {typeKey: "running"},
+    distance: 40000, duration: 12000, elevationGain: 400, averageSpeed: 3.8, activityTrainingLoad: 200},
+  {activityId: 5, startTimeLocal: "2026-12-05 07:00:00", activityType: {typeKey: "cycling"},
+    distance: 50000, duration: 15000, elevationGain: 500, averageSpeed: 4.0, activityTrainingLoad: 250},
+  {activityId: 6, startTimeLocal: "2026-12-06 07:00:00", activityType: {typeKey: "running"},
+    distance: 60000, duration: 18000, elevationGain: 600, averageSpeed: 4.2, activityTrainingLoad: 300},
+  {activityId: 7, startTimeLocal: "2026-12-07 07:00:00", activityType: {typeKey: "running"},
+    distance: 60000, duration: 21000, elevationGain: 700, averageSpeed: 4.5, activityTrainingLoad: 350}
+];
+
+test("bests rankings top 5 and ties", async () => {
+  const {w} = fixture(router([[SEARCH_PATH, bestsActs()]]));
+  const r = await call(w, "garmin_trends", {view: "bests", startDate: "2026-12-01", endDate: "2026-12-07"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(r.payload.view, "bests");
+  assert.equal(r.payload.derived, "Whole-activity values from Garmin activity summaries; not within-activity best efforts.");
+  assert.equal(r.payload.state, "complete");
+  assert.deepEqual(r.payload.unavailable, {});
+  assert.equal(r.payload.activitiesScanned, 7);
+  const ids = (ranking) => rowsOf(r.payload.rankings[ranking]).map((e) => e.activityId);
+  assert.deepEqual(ids("longestDistance"), [6, 7, 5, 4, 3]);
+  assert.deepEqual(ids("longestDuration"), [7, 6, 5, 4, 3]);
+  assert.deepEqual(ids("mostElevation"), [7, 6, 5, 4, 3]);
+  assert.deepEqual(ids("fastestAverageSpeed"), [7, 6, 5, 4, 2]);
+  assert.deepEqual(ids("highestLoad"), [7, 6, 5, 4, 3]);
+  // Only 3 activities carry power: a missing power field excludes the activity, never counts as 0.
+  assert.deepEqual(ids("bestPower60s"), [2, 3, 1]);
+  assert.deepEqual(ids("bestPower300s"), [3, 2, 1]);
+  assert.deepEqual(ids("bestPower1200s"), [3, 2, 1]);
+  assert.deepEqual(ids("bestPower3600s"), [3, 2, 1]);
+  // The distance tie (60000 on 12-06 and 12-07) is broken by the earlier date.
+  assert.deepEqual(rowsOf(r.payload.rankings.longestDistance), [
+    {activityId: 6, date: "2026-12-06", type: "running", value: 60000},
+    {activityId: 7, date: "2026-12-07", type: "running", value: 60000},
+    {activityId: 5, date: "2026-12-05", type: "cycling", value: 50000},
+    {activityId: 4, date: "2026-12-04", type: "running", value: 40000},
+    {activityId: 3, date: "2026-12-03", type: "running", value: 30000}
+  ]);
+});
+
+test("bests passes distance band and excludeChildren", async () => {
+  const {w, traffic} = fixture(router([[SEARCH_PATH, []]]));
+  const r = await call(w, "garmin_trends", {view: "bests", startDate: "2026-12-01", endDate: "2026-12-07",
+    activityType: "running", minDistance: 5000, maxDistance: 20000});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const reqs = gets(traffic, SEARCH_PATH);
+  assert.equal(reqs.length, 1);
+  const q = new URL(reqs[0].url).searchParams;
+  assert.equal(q.get("minDistance"), "5000");
+  assert.equal(q.get("maxDistance"), "20000");
+  assert.equal(q.get("activityType"), "running");
+  assert.equal(q.get("excludeChildren"), "true");
+  assert.equal(q.get("limit"), "99");
+  assert.equal(q.get("start"), "0");
+  assert.equal(r.payload.activityType, "running");
+  assert.equal(r.payload.minDistance, 5000);
+  assert.equal(r.payload.maxDistance, 20000);
+  assert.equal(r.payload.activitiesScanned, 0);
+});
+
+test("bests 366 days uses 14 chunk GETs", async () => {
+  const {w, traffic} = fixture(router([[SEARCH_PATH, []]]));
+  const r = await call(w, "garmin_trends", {view: "bests", startDate: "2024-01-01", endDate: "2024-12-31"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  assert.equal(gets(traffic, SEARCH_PATH).length, 14);
+  assert.equal(posts(traffic).length, 1);
+  assert.equal(r.payload.state, "complete");
+  assert.equal(r.payload.activitiesScanned, 0);
+  assert.deepEqual(r.payload.rankings, {});
+});
+
+test("bests never leaks names", async () => {
+  const acts = [{activityId: 987654321, activityName: "Morning Run", description: "secret-description",
+    ownerDisplayName: "Secret Owner", startLatitude: 12.345, startTimeLocal: "2026-12-01 07:00:00",
+    activityType: {typeKey: "running"}, distance: 10000, duration: 3000, averageSpeed: 3.3}];
+  const {w} = fixture(router([[SEARCH_PATH, acts]]));
+  const r = await call(w, "garmin_trends", {view: "bests", startDate: "2026-12-01", endDate: "2026-12-07"});
+  assert.equal(r.error, false, JSON.stringify(r.payload));
+  const text = JSON.stringify(r.payload);
+  for (const s of ["Morning Run", "secret-description", "Secret Owner", "12.345",
+    "activityName", "description", "ownerDisplayName", "startLatitude"])
+    assert.ok(!text.includes(s), "leaked: " + s);
+  // activityId is emitted by design, as the handle for garmin_activity_analysis.
+  assert.equal(rowsOf(r.payload.rankings.longestDistance)[0].activityId, 987654321);
+});
+
+test("bests argument errors", async () => {
+  const {w, traffic} = fixture(router([]));
+  const cases = [
+    [{view: "recovery", startDate: "2026-12-01", endDate: "2026-12-07", minDistance: 1000}, "invalid_arguments"],
+    [{view: "training_load", startDate: "2026-12-01", endDate: "2026-12-07", minDistance: 1000}, "invalid_arguments"],
+    [{view: "bests", startDate: "2026-12-01", endDate: "2026-12-07", minDistance: -5}, "invalid_arguments"],
+    [{view: "bests", startDate: "2026-12-01", endDate: "2026-12-07", minDistance: "5000"}, "invalid_arguments"],
+    [{view: "bests", startDate: "2026-12-01", endDate: "2026-12-07", maxDistance: 1.5}, "invalid_arguments"],
+    [{view: "bests", startDate: "2026-12-01", endDate: "2026-12-07", minDistance: 5000, maxDistance: 1000}, "invalid_arguments"],
+    [{view: "bests", startDate: "2026-01-01", endDate: "2027-01-02"}, "invalid_dates"],
+    [{view: "bests", startDate: "2026-12-01", endDate: "2026-12-07", families: ["daily"]}, "invalid_arguments"],
+    [{view: "bests", startDate: "2026-12-01", endDate: "2026-12-07", activityType: "Running!"}, "invalid_arguments"]
   ];
   for (const [args, code] of cases) {
     const r = await call(w, "garmin_trends", args);

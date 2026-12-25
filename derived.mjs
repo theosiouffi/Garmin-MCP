@@ -162,14 +162,15 @@ const FAMILIES = {
 
 async function trendsRead(args, access, send, key) {
   if (!args || typeof args !== "object" || Array.isArray(args) ||
-      Object.keys(args).some((k) => !["view", "startDate", "endDate", "bucket", "families", "activityType"].includes(k))) {
+      Object.keys(args).some((k) => !["view", "startDate", "endDate", "bucket", "families", "activityType", "minDistance", "maxDistance"].includes(k))) {
     throw new Error("invalid_arguments");
   }
   const t0 = parseDate(args.startDate), t1 = parseDate(args.endDate);
   if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 < t0 || (t1 - t0) / DAY_MS > 365) throw new Error("invalid_dates");
-  if (args.view !== "recovery" && args.view !== "training_load") throw new Error("invalid_view");
+  if (args.view !== "recovery" && args.view !== "training_load" && args.view !== "bests") throw new Error("invalid_view");
   if (args.view === "training_load") return trainingLoadRead(args, t0, t1, access, send, key);
-  if (args.activityType !== undefined) throw new Error("invalid_arguments");
+  if (args.view === "bests") return bestsRead(args, access, send, key);
+  if (args.activityType !== undefined || args.minDistance !== undefined || args.maxDistance !== undefined) throw new Error("invalid_arguments");
   const bucket = args.bucket === undefined ? "week" : args.bucket;
   if (!["day", "week", "month"].includes(bucket)) throw new Error("invalid_bucket");
   const startDate = args.startDate, endDate = args.endDate;
@@ -252,22 +253,10 @@ const LOAD_SPEC = {
   anaerobicTe: "anaerobicTrainingEffect"
 };
 
-async function trainingLoadRead(args, t0, t1, access, send, key) {
-  const startDate = args.startDate, endDate = args.endDate;
-  if ((t1 - t0) / DAY_MS + 1 > 120) throw new Error("invalid_dates");
-  if (args.families !== undefined) throw new Error("invalid_arguments");
-  let activityType;
-  if (args.activityType !== undefined) {
-    if (typeof args.activityType !== "string" || !TYPE_KEY.test(args.activityType)) throw new Error("invalid_arguments");
-    activityType = args.activityType;
-  }
-  const fetchStart = dateStr(t0 / DAY_MS - 27);
-  const chunks = chunkRange(fetchStart, endDate, 28);
-  const paramsFor = (chunk, start) => {
-    const p = {startDate: chunk.start, endDate: chunk.end, start, limit: 99, excludeChildren: true};
-    if (activityType) p.activityType = activityType;
-    return p;
-  };
+// Shared activity_search fetch: the first page of every chunk through runBudget, then
+// further pages sequentially while the 15-GET budget lasts. A chunk left with
+// unfetched pages is marked failed with page_limit.
+async function fetchActivityPages(chunks, paramsFor, access, send, key) {
   const auth = "Bearer " + await access(key);
   let gets = 0;
   const first = chunks.map((c) => buildRequest("activity_search", paramsFor(c, 0)));
@@ -284,7 +273,6 @@ async function trainingLoadRead(args, t0, t1, access, send, key) {
     try { parsed = JSON.parse(raw); } catch { st[i].failed = "data_format"; return; }
     st[i].pages = [Array.isArray(parsed) ? parsed : []];
   });
-  // Further pages, sequentially, while the 15-GET budget lasts.
   for (const s of st) {
     if (s.failed) continue;
     let start = 99;
@@ -303,6 +291,27 @@ async function trainingLoadRead(args, t0, t1, access, send, key) {
     }
     if (!s.failed && s.pages[s.pages.length - 1].length === 99 && gets >= 15) s.failed = "page_limit";
   }
+  return st;
+}
+
+async function trainingLoadRead(args, t0, t1, access, send, key) {
+  const startDate = args.startDate, endDate = args.endDate;
+  if ((t1 - t0) / DAY_MS + 1 > 120) throw new Error("invalid_dates");
+  if (args.families !== undefined) throw new Error("invalid_arguments");
+  if (args.minDistance !== undefined || args.maxDistance !== undefined) throw new Error("invalid_arguments");
+  let activityType;
+  if (args.activityType !== undefined) {
+    if (typeof args.activityType !== "string" || !TYPE_KEY.test(args.activityType)) throw new Error("invalid_arguments");
+    activityType = args.activityType;
+  }
+  const fetchStart = dateStr(t0 / DAY_MS - 27);
+  const chunks = chunkRange(fetchStart, endDate, 28);
+  const paramsFor = (chunk, start) => {
+    const p = {startDate: chunk.start, endDate: chunk.end, start, limit: 99, excludeChildren: true};
+    if (activityType) p.activityType = activityType;
+    return p;
+  };
+  const st = await fetchActivityPages(chunks, paramsFor, access, send, key);
   const unavailable = {};
   let anyFailure = false;
   for (const s of st) if (s.failed) { anyFailure = true; if (!unavailable.activities) unavailable.activities = s.failed; }
@@ -328,14 +337,14 @@ async function trainingLoadRead(args, t0, t1, access, send, key) {
       let day = byDay.get(picked.date);
       if (!day) {
         day = {load: 0, activities: 0, withoutLoad: 0, durationSeconds: 0, distanceM: 0,
-          z: [0, 0, 0, 0, 0], aerobicTe: [], anaerobicTe: [], types: new Map()};
+          z: [0, 0, 0, 0, 0], zoneSeen: false, aerobicTe: [], anaerobicTe: [], types: new Map()};
         byDay.set(picked.date, day);
       }
       day.activities++;
       if (typeof picked.load === "number") day.load += picked.load; else day.withoutLoad++;
       if (typeof picked.durationSeconds === "number") day.durationSeconds += picked.durationSeconds;
       if (typeof picked.distanceM === "number") day.distanceM += picked.distanceM;
-      for (let z = 1; z <= 5; z++) if (typeof picked["z" + z] === "number") day.z[z - 1] += picked["z" + z];
+      for (let z = 1; z <= 5; z++) if (typeof picked["z" + z] === "number") { day.z[z - 1] += picked["z" + z]; day.zoneSeen = true; }
       if (typeof picked.aerobicTe === "number") day.aerobicTe.push(picked.aerobicTe);
       if (typeof picked.anaerobicTe === "number") day.anaerobicTe.push(picked.anaerobicTe);
       if (typeof picked.type === "string") {
@@ -387,7 +396,7 @@ async function trainingLoadRead(args, t0, t1, access, send, key) {
     let w = weekByKey.get(wk);
     if (!w) {
       w = {start: ed, end: ed, knownDays: 0, activities: 0, durationSeconds: 0, distanceM: 0, load: 0,
-        z: [0, 0, 0, 0, 0], aerobicTe: [], anaerobicTe: []};
+        z: [0, 0, 0, 0, 0], zoneSeen: false, aerobicTe: [], anaerobicTe: []};
       weekByKey.set(wk, w); weeks.push(w);
     }
     w.end = ed;
@@ -400,6 +409,7 @@ async function trainingLoadRead(args, t0, t1, access, send, key) {
     w.distanceM += day.distanceM;
     w.load += day.load;
     for (let z = 0; z < 5; z++) w.z[z] += day.z[z];
+    if (day.zoneSeen) w.zoneSeen = true;
     w.aerobicTe.push(...day.aerobicTe);
     w.anaerobicTe.push(...day.anaerobicTe);
     for (const [type, t] of day.types) {
@@ -423,7 +433,7 @@ async function trainingLoadRead(args, t0, t1, access, send, key) {
       out.durationSeconds = round1(w.durationSeconds);
       out.distanceM = round1(w.distanceM);
       out.load = round1(w.load);
-      for (let z = 0; z < 5; z++) out["z" + (z + 1) + "Seconds"] = round1(w.z[z]);
+      if (w.zoneSeen) for (let z = 0; z < 5; z++) out["z" + (z + 1) + "Seconds"] = round1(w.z[z]);
       if (w.aerobicTe.length) out.aerobicTeMean = mean(w.aerobicTe);
       if (w.anaerobicTe.length) out.anaerobicTeMean = mean(w.anaerobicTe);
     }
@@ -442,6 +452,98 @@ async function trainingLoadRead(args, t0, t1, access, send, key) {
   if (activityType) body.activityType = activityType;
   return {body, meta: {sections: ["days", "weeks", "sports", "unavailable"], next: "Use a shorter range or one activityType."},
     isError: totalRows === 0 && anyFailure};
+}
+
+const BEST_SPEC = {
+  id: "activityId",
+  date: {path: "startTimeLocal", datePrefix: true},
+  type: {path: "activityType.typeKey", slug: TYPE_KEY},
+  distance: "distance",
+  duration: "duration",
+  elevationGain: "elevationGain",
+  averageSpeed: "averageSpeed",
+  load: "activityTrainingLoad",
+  power60: "maxAvgPower_60",
+  power300: "maxAvgPower_300",
+  power1200: "maxAvgPower_1200",
+  power3600: "maxAvgPower_3600"
+};
+const BEST_RANKINGS = [
+  ["longestDistance", "distance"], ["longestDuration", "duration"], ["mostElevation", "elevationGain"],
+  ["fastestAverageSpeed", "averageSpeed"], ["highestLoad", "load"],
+  ["bestPower60s", "power60"], ["bestPower300s", "power300"],
+  ["bestPower1200s", "power1200"], ["bestPower3600s", "power3600"]
+];
+
+async function bestsRead(args, access, send, key) {
+  const startDate = args.startDate, endDate = args.endDate;
+  if (args.families !== undefined) throw new Error("invalid_arguments");
+  let activityType, minDistance, maxDistance;
+  if (args.activityType !== undefined) {
+    if (typeof args.activityType !== "string" || !TYPE_KEY.test(args.activityType)) throw new Error("invalid_arguments");
+    activityType = args.activityType;
+  }
+  if (args.minDistance !== undefined) {
+    if (!Number.isSafeInteger(args.minDistance) || args.minDistance < 0) throw new Error("invalid_arguments");
+    minDistance = args.minDistance;
+  }
+  if (args.maxDistance !== undefined) {
+    if (!Number.isSafeInteger(args.maxDistance) || args.maxDistance < 0) throw new Error("invalid_arguments");
+    maxDistance = args.maxDistance;
+  }
+  if (minDistance !== undefined && maxDistance !== undefined && minDistance > maxDistance) throw new Error("invalid_arguments");
+  const chunks = chunkRange(startDate, endDate, 28);
+  const paramsFor = (chunk, start) => {
+    const p = {startDate: chunk.start, endDate: chunk.end, start, limit: 99, excludeChildren: true};
+    if (activityType) p.activityType = activityType;
+    if (minDistance !== undefined) p.minDistance = minDistance;
+    if (maxDistance !== undefined) p.maxDistance = maxDistance;
+    return p;
+  };
+  const st = await fetchActivityPages(chunks, paramsFor, access, send, key);
+  const unavailable = {};
+  let anyFailure = false;
+  for (const s of st) if (s.failed) { anyFailure = true; if (!unavailable.activities) unavailable.activities = s.failed; }
+  // Rows need a numeric activityId (the handle for garmin_activity_analysis) and an
+  // in-range date; duplicates across pages and chunks are dropped by activityId.
+  const seen = new Set();
+  const rows = [];
+  for (const s of st) {
+    if (s.failed) continue;
+    for (const page of s.pages) for (const row of page) {
+      const picked = pickNumbers(row, BEST_SPEC);
+      if (typeof picked.id !== "number" || typeof picked.date !== "string") continue;
+      if (picked.date < startDate || picked.date > endDate) continue;
+      if (seen.has(picked.id)) continue;
+      seen.add(picked.id);
+      rows.push(picked);
+    }
+  }
+  const rankings = {};
+  for (const [name, field] of BEST_RANKINGS) {
+    const top = rows.filter((r) => typeof r[field] === "number")
+      .sort((a, b) => b[field] - a[field] || (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+      .slice(0, 5)
+      .map((r) => {
+        const e = {activityId: r.id, date: r.date};
+        if (typeof r.type === "string") e.type = r.type;
+        e.value = r[field];
+        return e;
+      });
+    if (top.length) rankings[name] = top;
+  }
+  const body = {
+    source: SOURCE, view: "bests",
+    derived: "Whole-activity values from Garmin activity summaries; not within-activity best efforts.",
+    startDate, endDate,
+    state: Object.keys(unavailable).length ? "partial" : "complete",
+    unavailable, activitiesScanned: rows.length, rankings
+  };
+  if (activityType) body.activityType = activityType;
+  if (minDistance !== undefined) body.minDistance = minDistance;
+  if (maxDistance !== undefined) body.maxDistance = maxDistance;
+  return {body, meta: {sections: ["rankings", "unavailable"], next: "Use a shorter range, one activityType, or a distance band."},
+    isError: rows.length === 0 && anyFailure};
 }
 
 const DAY_DAILY_SPEC = {
@@ -684,14 +786,16 @@ const annotations = {readOnlyHint: true, destructiveHint: false, openWorldHint: 
 export const derivedTools = [
   {
     name: "garmin_trends",
-    description: "Recovery trends over up to 366 days, bucketed by day, week or month: resting HR, HRV, sleep, stress, Body Battery, respiration, SpO2, intensity minutes and steps. Computed by this server from Garmin daily data. Use garmin_recovery for raw records of up to 28 days. training_load: daily load from per-activity training load with 7- and 28-day rolling means, ratio, monotony and strain, plus weekly volume, zones and sports. Computed by this server; not Garmin Training Status.",
+    description: "Recovery trends over up to 366 days, bucketed by day, week or month: resting HR, HRV, sleep, stress, Body Battery, respiration, SpO2, intensity minutes and steps. Computed by this server from Garmin daily data. Use garmin_recovery for raw records of up to 28 days. training_load: daily load from per-activity training load with 7- and 28-day rolling means, ratio, monotony and strain, plus weekly volume, zones and sports. Computed by this server; not Garmin Training Status. bests: top 5 whole-activity rankings over up to 366 days (distance, duration, elevation gain, average speed, training load, and max average power over 60 s, 300 s, 1200 s and 3600 s), filterable by activityType and a minDistance/maxDistance band in metres. Whole-activity values from Garmin summaries; not within-activity best efforts.",
     inputSchema: {type: "object", properties: {
-      view: {type: "string", enum: ["recovery", "training_load"]},
+      view: {type: "string", enum: ["recovery", "training_load", "bests"]},
       startDate: {type: "string", format: "date"},
       endDate: {type: "string", format: "date"},
       bucket: {type: "string", enum: ["day", "week", "month"]},
       families: {type: "array", items: {type: "string", enum: ["daily", "hrv", "sleep"]}},
-      activityType: {type: "string", pattern: "^[a-z0-9_]{1,40}$"}
+      activityType: {type: "string", pattern: "^[a-z0-9_]{1,40}$"},
+      minDistance: {type: "integer", minimum: 0},
+      maxDistance: {type: "integer", minimum: 0}
     }, required: ["view", "startDate", "endDate"], additionalProperties: false},
     annotations
   },
