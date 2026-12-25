@@ -85,6 +85,8 @@ Then open a fresh chat with the connected plugin and ask: **“@Garmin, list the
 
 Optional source tests use synthetic data and work with Node.js on either platform: `npm test` and `npm run test:oauth` on macOS, or `npm.cmd test` and `npm.cmd run test:oauth` in Windows PowerShell.
 
+CI runs these tests on Node.js 22 and 24, audits dependencies, and dry-runs both Wrangler configurations. Pushes to `main` require approval in the `production` GitHub environment before the Bearer Worker is deployed and smoke-tested; see [CI/CD setup](docs/CICD.md).
+
 ## What it can read
 
 | Tool | Returns |
